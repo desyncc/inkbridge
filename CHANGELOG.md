@@ -6,6 +6,16 @@ All notable changes to InkBridge are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Two syncs can no longer run at once.** The daemon, `sync` run by hand, a scheduled job and the
+  dashboard each started their own, and two overlapping would transcribe the same pages twice and
+  race to rewrite the same daily note. A sync now takes a lock (`sync_run.lock` in the data
+  directory) for its whole run, and a second one says it is waiting and starts when the first is
+  done. A dry run writes nothing, so it never waits.
+- **A long-running daemon starts each sync from the saved state.** It used to keep the state it
+  read at startup, so after another sync had done the work it would do it all again.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added

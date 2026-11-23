@@ -1,3 +1,5 @@
+import functools
+import inspect
 import os
 import re
 from datetime import datetime, timedelta
@@ -9,10 +11,12 @@ from .config import Config
 from .jsonstore import read_json, update_json
 from .paths import command, data_path, restrict_permissions
 from .ocr import OCREngine, OCRError
+from .runlock import sync_run_lock
 from .vault import ObsidianVault, _to_date_str
 
 STATE_FILE = data_path("sync_state.json")
 LOCAL_CACHE_DIR = data_path("cache")
+RUN_LOCK_FILE = data_path("sync_run.lock")
 
 
 def _page_sort_key(page: Dict[str, Any]):
@@ -24,6 +28,39 @@ def _page_sort_key(page: Dict[str, Any]):
 
 
 EMPTY_STATE = {"notes": {}, "last_full_sync": None}
+
+
+def _one_sync_at_a_time(method):
+    """
+    Makes a sync entry point wait for any other sync (this process's or another's) to finish,
+    then start from the state that sync saved. A dry run writes nothing, so it never waits.
+    """
+    signature = inspect.signature(method)
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        if bound.arguments.get("dry_run"):
+            return method(self, *args, **kwargs)
+
+        progress_cb = bound.arguments.get("progress_cb")
+
+        def say_waiting():
+            message = "Another sync is running; waiting for it to finish..."
+            if progress_cb:
+                progress_cb(message, 0.0)
+            else:
+                print(message)
+
+        with sync_run_lock(RUN_LOCK_FILE, on_wait=say_waiting) as outermost:
+            if outermost:
+                # A long-lived engine (the daemon's) may be holding state from before the
+                # sync it just waited for, and would redo that sync's work.
+                self.state = self._load_state()
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def load_sync_state() -> dict:
@@ -538,6 +575,7 @@ class SyncEngine:
 
         return synced_count
 
+    @_one_sync_at_a_time
     def sync_all(
         self,
         force: bool = False,
@@ -755,6 +793,7 @@ class SyncEngine:
 
         return None
 
+    @_one_sync_at_a_time
     def sync_resource(
         self,
         app_type: int,
@@ -801,6 +840,7 @@ class SyncEngine:
         j_uuid = journal_folder.get("uuid") or journal_folder.get("resourceId")
         return self.client.get_folder_items(app_type=1, resource_id=j_uuid)
 
+    @_one_sync_at_a_time
     def sync_recent_journals(
         self,
         days_back: int = 14,
@@ -868,6 +908,7 @@ class SyncEngine:
             lines.append(f"{indent}- [{checked}] {content}")
         return "\n".join(lines)
 
+    @_one_sync_at_a_time
     def sync_daily_app(
         self,
         days_back: Optional[int] = None,

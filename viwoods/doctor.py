@@ -144,7 +144,11 @@ def _local_models(url: str, key: str, headers: Optional[dict] = None) -> List[st
     reply = httpx.get(url, timeout=LOCAL_SERVER_TIMEOUT, **({"headers": headers} if headers else {}))
     reply.raise_for_status()
     body = reply.json()
-    return [m.get("name") or m.get("id") or "" for m in body.get(key, [])]
+    # Ollama names a model by "name". An OpenAI-style list ("data") names it by "id"; a hosted
+    # one such as OpenRouter also has a display "name" there ("Anthropic: Claude Haiku 5.5"),
+    # which is not what a request is made with.
+    first, second = ("id", "name") if key == "data" else ("name", "id")
+    return [m.get(first) or m.get(second) or "" for m in body.get(key, [])]
 
 
 def check_ocr(cfg: Config) -> List[Check]:

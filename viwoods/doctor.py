@@ -140,8 +140,8 @@ def _installed(wanted: str, available: List[str]) -> bool:
     return wanted in available or (":" not in wanted and f"{wanted}:latest" in available)
 
 
-def _local_models(url: str, key: str) -> List[str]:
-    reply = httpx.get(url, timeout=LOCAL_SERVER_TIMEOUT)
+def _local_models(url: str, key: str, headers: Optional[dict] = None) -> List[str]:
+    reply = httpx.get(url, timeout=LOCAL_SERVER_TIMEOUT, **({"headers": headers} if headers else {}))
     reply.raise_for_status()
     body = reply.json()
     return [m.get("name") or m.get("id") or "" for m in body.get(key, [])]
@@ -165,7 +165,9 @@ def check_ocr(cfg: Config) -> List[Check]:
     if engine == "lmstudio":
         base = cfg.lmstudio_url.rstrip("/")
         try:
-            models = _local_models(f"{base}/models", "data")
+            lm_key = (cfg.lmstudio_api_key or "").strip()
+            models = _local_models(f"{base}/models", "data",
+                                   {"Authorization": f"Bearer {lm_key}"} if lm_key else None)
         except Exception:
             return [Check("LM Studio", FAIL, f"not reachable at {cfg.lmstudio_url}",
                           "Start LM Studio's local server and load a vision model")]
@@ -230,6 +232,7 @@ def run_checks() -> List[Check]:
     run(check_last_sync)
 
     secrets = [s for s in (getattr(cfg, "token", ""), getattr(cfg, "gemini_api_key", ""),
+                           getattr(cfg, "lmstudio_api_key", ""),
                            getattr(cfg, "notify_url", "")) if s and len(s) > 6]
     for c in checks:
         for secret in secrets:

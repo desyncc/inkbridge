@@ -48,7 +48,7 @@ And the dashboard puts the ink beside the extracted text, so you can check a tra
 - **🔍 Multi-Engine OCR Pipeline**:
   - **Ollama Vision (default)**: local vision LLMs (e.g. `qwen3.5:9b`, `qwen2.5-vl-7b-instruct`) via native `/api/chat`. Zero cloud dependencies.
   - **Google Gemini Vision**: multimodal cloud transcription via a Google AI Studio API key (`gemini-3.8-flash` by default).
-  - **Local LM Studio**: any OpenAI-compatible vision endpoint.
+  - **OpenAI-compatible endpoint (`lmstudio`)**: LM Studio or any OpenAI-compatible vision server. Add an API key and it can be a hosted service such as OpenRouter (e.g. Claude Haiku 5.5), in which case your page images are sent to that service.
   - **Windows Native OCR**: 100% offline via `Windows.Media.Ocr`. **Windows only**, and built for printed text, so expect rough results on handwriting. On Linux/macOS it reports an error and pages wait to be retried until you pick another engine.
   - **Content-Addressable Cache**: keyed `engine:model:sha256`, so a page is transcribed once per model and switching models re-transcribes rather than serving a stale result.
 - **🏷️ Optional Auto-Tagging**: set `infer_tags` to have the active engine's model read a notebook's combined transcript and suggest Obsidian tags for its frontmatter (`max_inferred_tags` caps how many). Cached the same way transcripts are, so it costs one text call per notebook, not per sync.
@@ -148,7 +148,7 @@ project folder:
 
 | Path | Contents |
 | --- | --- |
-| `~/.viwoods/config.json` | Settings, including your Viwoods token and Gemini key |
+| `~/.viwoods/config.json` | Settings, including your Viwoods token and any OCR API keys |
 | `~/.viwoods/sync_state.json` | What has been synced, per note |
 | `~/.viwoods/ocr_cache.json` | Transcripts, keyed by engine, model and image hash |
 | `~/.viwoods/cache/` | Downloaded page scans and recordings |
@@ -227,7 +227,8 @@ default:
 | `day_first` | How to read a notebook named like `04-05-2026`: `false` (default) is April 5, `true` is 4 May. Names that can only be read one way, like `13-04-2026`, are always read correctly. |
 | `ocr_engine` | `ollama`, `lmstudio`, `gemini` or `windows` (Windows only). |
 | `gemini_api_key`, `gemini_model` | Google AI Studio API key and model. A config still set to the old default `gemini-2.0-flash`, which Google shut down in June 2026, uses `gemini-3.8-flash` instead. |
-| `lmstudio_url`, `lmstudio_model` | OpenAI-compatible vision endpoint and model. |
+| `lmstudio_url`, `lmstudio_model` | OpenAI-compatible vision endpoint and model: LM Studio, or a hosted service. |
+| `lmstudio_api_key` | API key for a hosted OpenAI-compatible service, sent as a bearer token. Leave empty for LM Studio. A key marks the endpoint as hosted: page scans are sent to that service, the sync doesn't wait for your GPU (`gpu_busy_limit`), and no sampling setting is sent. For [OpenRouter](https://openrouter.ai): `lmstudio_url` `https://openrouter.ai/api/v1`, `lmstudio_model` e.g. `anthropic/claude-haiku-5.5`; set the key in the dashboard's Settings tab. |
 | `ollama_url`, `ollama_model` | Ollama endpoint and vision model. |
 | `ollama_think` | Pass `think` to Ollama for reasoning models. |
 | `ollama_keep_alive` | How long Ollama keeps the model in memory after a call, as an Ollama duration (`"30s"`, `"5m"`, `"0"` = unload at once). Empty leaves Ollama's default (5 minutes). |
@@ -246,7 +247,7 @@ default:
 
 > **Editing `config.json` by hand**: it must stay valid JSON, so write Windows paths with doubled backslashes (`"C:\\Users\\You\\Obsidian"`) or forward slashes (`"C:/Users/You/Obsidian"`). If the file doesn't parse, InkBridge stops and tells you the line and column; it never overwrites it.
 
-> **These files hold secrets.** `config.json` contains your Viwoods JWT and your Gemini API key; `ocr_cache.json`, `sync_state.json` and `cache/` contain your note contents and page scans. They live outside the repository, and their old project-root names are listed in `.gitignore` — keep them out of version control and out of shared folders.
+> **These files hold secrets.** `config.json` contains your Viwoods JWT and your OCR API keys (Gemini, and the OpenAI-compatible service if you use one); `ocr_cache.json`, `sync_state.json` and `cache/` contain your note contents and page scans. They live outside the repository, and their old project-root names are listed in `.gitignore` — keep them out of version control and out of shared folders.
 
 ---
 
@@ -411,7 +412,7 @@ docker compose up -d --build
 
 > **Already running InkBridge in Docker?** After updating, the dashboard is no longer reachable at `http://<your-server-ip>:8765`. Use the SSH tunnel below, or, to keep reaching it over your network, change the port mapping to `"8765:8765"` and set `VIWOODS_ALLOWED_HOSTS` as described below, then run `docker compose up -d --build`. Your config and synced data are unaffected.
 
-The dashboard has no login and holds your Viwoods token and Gemini key, so
+The dashboard has no login and holds your Viwoods token and OCR API keys, so
 the compose file only publishes it on the server's own loopback address. To
 use it from your desktop, open an SSH tunnel and browse to
 `http://localhost:8765`:
@@ -503,7 +504,7 @@ Attachment names are `<title>_<uuid8>_p<n>.png`; the title is truncated first so
 | Where | Why |
 | --- | --- |
 | Viwoods Cloud (`api.viwoods.com`, and the image links it gives you) | Listing and downloading your notebooks. This is the same service your tablet syncs with. |
-| Your OCR engine | **Ollama and LM Studio** run on your machine (or the one you point `ollama_url` / `lmstudio_url` at), so your pages stay local. **Gemini** sends each page image to Google. **Windows OCR** is entirely offline. |
+| Your OCR engine | **Ollama and LM Studio** run on your machine (or the one you point `ollama_url` / `lmstudio_url` at), so your pages stay local. **Gemini** sends each page image to Google. **An OpenAI-compatible endpoint with an API key** (`lmstudio_api_key`, e.g. OpenRouter) sends each page image to that service, and on to whichever model provider it routes to; check that service's data policy. **Windows OCR** is entirely offline. |
 | Your `notify_url`, if you set one | Alerts. They name causes and counts, never notebooks or page text. |
 
 **What's stored.** Your token and keys live in `~/.viwoods/config.json`, in plain text, readable only by your user. Your password is never stored. See [SECURITY.md](SECURITY.md) for the details, including the dashboard (local only, no login).

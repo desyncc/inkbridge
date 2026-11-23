@@ -6,6 +6,17 @@ All notable changes to InkBridge are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Hosted OpenAI-compatible services (OpenRouter) as an OCR engine.** The `lmstudio` engine now
+  takes an optional `lmstudio_api_key`, sent as a bearer token, so it can talk to a hosted service
+  such as OpenRouter (`lmstudio_url` `https://openrouter.ai/api/v1`, `lmstudio_model` e.g.
+  `anthropic/claude-haiku-5.5`). A key marks the endpoint as hosted: a sync no longer waits for your
+  GPU before calling it, and no `temperature` is sent, which some hosted models reject. Without a key
+  nothing changes for LM Studio. The dashboard's Settings tab gets the URL, model and key fields
+  (the key is write-only, like the others), `doctor` checks the endpoint with the key, and the key
+  is kept out of `doctor` output.
+
 ### Fixed
 
 - **Two syncs can no longer run at once.** The daemon, `sync` run by hand, a scheduled job and the

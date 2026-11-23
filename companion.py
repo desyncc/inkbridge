@@ -70,6 +70,8 @@ def cmd_status():
     elif cfg.ocr_engine == "lmstudio":
         print(f"LM Studio URL:       {cfg.lmstudio_url}")
         print(f"LM Studio Model:     {cfg.lmstudio_model}")
+        if (cfg.lmstudio_api_key or "").strip():
+            print("LM Studio API key:   set (a hosted service: page scans leave this machine)")
     elif cfg.ocr_engine == "gemini":
         print(f"Gemini Model:        {cfg.gemini_model}")
     print("-" * 55)

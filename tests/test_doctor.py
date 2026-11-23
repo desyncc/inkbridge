@@ -55,6 +55,7 @@ class Servers:
     def __init__(self):
         self.ollama_models = ["qwen3.5:9b"]
         self.lmstudio_models = ["qwen2.5-vl-7b-instruct"]
+        self.lmstudio_display_names = False  # hosted services (OpenRouter) list a display name beside each id
         self.down = False
         self.urls = []
         self.headers = []
@@ -68,7 +69,9 @@ class Servers:
             return httpx.Response(200, json={"models": [{"name": n} for n in self.ollama_models]},
                                   request=httpx.Request("GET", url))
         if url.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": n} for n in self.lmstudio_models]},
+            return httpx.Response(200, json={"data": [
+                {"id": n, **({"name": f"Vendor: {n.title()}"} if self.lmstudio_display_names else {})}
+                for n in self.lmstudio_models]},
                                   request=httpx.Request("GET", url))
         return httpx.Response(404, request=httpx.Request("GET", url))
 
@@ -344,3 +347,15 @@ def test_a_hosted_openai_compatible_endpoint_is_checked_with_its_key(vault, serv
     assert servers.headers[-1] == {"Authorization": "Bearer sk-or-v1-SECRET-KEY-VALUE"}
     assert check(checks, "LM Studio").status == doctor.OK
     assert "sk-or-v1-SECRET-KEY-VALUE" not in doctor.render(checks)
+
+
+def test_a_hosted_model_is_found_by_its_id_not_its_display_name(vault, servers):
+    # OpenRouter lists "id": "anthropic/claude-haiku-5.5" beside "name": "Anthropic: Claude Haiku 5.5".
+    servers.lmstudio_models = ["anthropic/claude-haiku-5.5"]
+    servers.lmstudio_display_names = True
+    good_config(vault, ocr_engine="lmstudio", lmstudio_url="https://openrouter.ai/api/v1",
+                lmstudio_model="anthropic/claude-haiku-5.5", lmstudio_api_key="sk-or-v1-SECRET-KEY-VALUE")
+
+    checks = doctor.run_checks()
+
+    assert check(checks, "LM Studio").status == doctor.OK, doctor.render(checks)

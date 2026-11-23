@@ -369,17 +369,33 @@ class OCREngine:
             data = resp.json()
             return data.get("message", {}).get("content", "").strip()
 
+    def _is_hosted(self) -> bool:
+        """
+        An API key means the OpenAI-compatible endpoint is a hosted service (OpenRouter, say),
+        not a model server on this machine: it doesn't use this GPU, and hosted models may
+        reject sampling settings the local ones accept.
+        """
+        return bool((self.config.lmstudio_api_key or "").strip())
+
+    def _openai_headers(self) -> dict:
+        key = (self.config.lmstudio_api_key or "").strip()
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def _openai_payload(self, model: str, messages: list) -> dict:
+        payload = {"model": model, "messages": messages}
+        if not self._is_hosted():
+            payload["temperature"] = 0.2
+        return payload
+
     def _chat_lmstudio(self, prompt: str) -> str:
         """Text-only OpenAI-compatible chat call, used for tag inference."""
-        self._gpu_gate()
+        if not self._is_hosted():
+            self._gpu_gate()
         url = f"{self.config.lmstudio_url.rstrip('/')}/chat/completions"
-        payload = {
-            "model": self.config.lmstudio_model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.2
-        }
+        payload = self._openai_payload(
+            self.config.lmstudio_model, [{"role": "user", "content": prompt}])
         with httpx.Client(timeout=60.0) as client:
-            resp = client.post(url, json=payload)
+            resp = client.post(url, json=payload, headers=self._openai_headers())
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices", [])
@@ -499,8 +515,9 @@ if ($engine -eq $null) {{
         return ""
 
     def _transcribe_lmstudio(self, image_path: str, context: str = "") -> str:
-        """Transcribes image using local LM Studio / OpenAI-compatible Vision API."""
-        self._gpu_gate()
+        """Transcribes image using LM Studio or another OpenAI-compatible Vision API."""
+        if not self._is_hosted():
+            self._gpu_gate()
         with open(image_path, "rb") as f:
             img_b64 = base64.b64encode(f.read()).decode("utf-8")
 
@@ -510,22 +527,18 @@ if ($engine -eq $null) {{
         )
 
         url = f"{self.config.lmstudio_url.rstrip('/')}/chat/completions"
-        payload = {
-            "model": self.config.lmstudio_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}
-                    ]
-                }
-            ],
-            "temperature": 0.2
-        }
+        payload = self._openai_payload(self.config.lmstudio_model, [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}
+                ]
+            }
+        ])
 
         with httpx.Client(timeout=60.0) as client:
-            resp = client.post(url, json=payload)
+            resp = client.post(url, json=payload, headers=self._openai_headers())
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices", [])

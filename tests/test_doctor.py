@@ -57,9 +57,11 @@ class Servers:
         self.lmstudio_models = ["qwen2.5-vl-7b-instruct"]
         self.down = False
         self.urls = []
+        self.headers = []
 
     def get(self, url, **kwargs):
         self.urls.append(url)
+        self.headers.append(kwargs.get("headers") or {})
         if self.down:
             raise httpx.ConnectError("refused")
         if url.endswith("/api/tags"):
@@ -330,3 +332,15 @@ def test_doctor_is_wired_into_the_cli(monkeypatch):
     monkeypatch.setattr(companion.sys, "argv", ["companion.py", "doctor"])
     companion.main()
     assert called == [True]
+
+
+def test_a_hosted_openai_compatible_endpoint_is_checked_with_its_key(vault, servers):
+    good_config(vault, ocr_engine="lmstudio", lmstudio_url="https://openrouter.ai/api/v1",
+                lmstudio_model="qwen2.5-vl-7b-instruct", lmstudio_api_key="sk-or-v1-SECRET-KEY-VALUE")
+
+    checks = doctor.run_checks()
+
+    assert servers.urls[-1] == "https://openrouter.ai/api/v1/models"
+    assert servers.headers[-1] == {"Authorization": "Bearer sk-or-v1-SECRET-KEY-VALUE"}
+    assert check(checks, "LM Studio").status == doctor.OK
+    assert "sk-or-v1-SECRET-KEY-VALUE" not in doctor.render(checks)

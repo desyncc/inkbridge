@@ -295,7 +295,7 @@
             <select id="cfgOcrEngine" class="input-select">
               <option value="ollama">Ollama Vision (Local, e.g. qwen3.5:9b)</option>
               <option value="gemini">Google Gemini Vision (High accuracy for cursive & formatted notes)</option>
-              <option value="lmstudio">Local LM Studio (Self-hosted Homelab Vision)</option>
+              <option value="lmstudio">OpenAI-compatible (LM Studio, OpenRouter, ...)</option>
               <option value="windows">Windows Native OCR (Built-in, 100% Offline)</option>
             </select>
           </div>
@@ -346,13 +346,18 @@
           <div id="secLMStudio" class="engine-details hidden">
             <div class="form-row">
               <div class="form-group">
-                <label for="cfgLMStudioUrl">LM Studio / Local API URL</label>
+                <label for="cfgLMStudioUrl">API URL (LM Studio, or a hosted service)</label>
                 <input type="text" id="cfgLMStudioUrl" class="input-text" value="http://localhost:1234/v1">
               </div>
               <div class="form-group">
                 <label for="cfgLMStudioModel">Vision Model Name</label>
                 <input type="text" id="cfgLMStudioModel" class="input-text" value="qwen2.5-vl-7b-instruct">
               </div>
+            </div>
+            <div class="form-group">
+              <label for="cfgLMStudioKey">API Key</label>
+              <input type="password" id="cfgLMStudioKey" class="input-text" placeholder="sk-or-...">
+              <small class="form-hint">Only for a hosted service such as OpenRouter (URL <code>https://openrouter.ai/api/v1</code>, model e.g. <code>anthropic/claude-haiku-5.5</code>). Leave empty for LM Studio. With a key, your page scans are sent to that service to be transcribed.</small>
             </div>
           </div>
         </div>

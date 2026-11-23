@@ -57,6 +57,7 @@ class Config(BaseModel):
     gemini_model: str = "gemini-3.8-flash"
     lmstudio_url: str = "http://localhost:1234/v1"
     lmstudio_model: str = "qwen2.5-vl-7b-instruct"
+    lmstudio_api_key: Optional[str] = ""  # for a hosted OpenAI-compatible service, e.g. OpenRouter
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3.5:9b"
     ollama_think: bool = False

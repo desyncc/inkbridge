@@ -173,6 +173,7 @@ class ConfigUpdateRequest(BaseModel):
     gemini_model: Optional[str] = None
     lmstudio_url: Optional[str] = None
     lmstudio_model: Optional[str] = None
+    lmstudio_api_key: Optional[str] = None
     ollama_url: Optional[str] = None
     ollama_model: Optional[str] = None
     ollama_think: Optional[bool] = None
@@ -549,7 +550,7 @@ def update_config(req: ConfigUpdateRequest):
     return {"code": 200, "message": "Configuration saved.", "config": get_config()["config"]}
 
 
-SECRET_FIELDS = ("token", "gemini_api_key", "notify_url")
+SECRET_FIELDS = ("token", "gemini_api_key", "lmstudio_api_key", "notify_url")
 
 
 def _mask_secret(value: Optional[str]) -> str:

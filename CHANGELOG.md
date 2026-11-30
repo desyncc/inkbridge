@@ -6,6 +6,12 @@ All notable changes to InkBridge are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Handwritten to-dos in the Viwoods Daily app (returned by the API with an empty `content` field and
+  an ink PNG `url`) were skipped instead of downloaded and transcribed, and top-level to-dos sent
+  with `level=100` were indented as sub-items after the first line.
+
 ## [1.1.0] - 2026-10-21
 
 ### Added

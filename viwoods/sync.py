@@ -3,7 +3,7 @@ import inspect
 import os
 import re
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .client import ViwoodsClient
@@ -25,6 +25,13 @@ def _page_sort_key(page: Dict[str, Any]):
         return (0, int(page.get("pageNo")))
     except (TypeError, ValueError):
         return (1, 0)
+
+
+def _todo_sort_key(item: Dict[str, Any]):
+    """Orders to-dos by createdAt then id, accepting both int and UUID ids."""
+    raw_id = item.get("id")
+    id_key = (0, raw_id) if isinstance(raw_id, int) else (1, str(raw_id or ""))
+    return (item.get("createdAt") or "", id_key)
 
 
 EMPTY_STATE = {"notes": {}, "last_full_sync": None}
@@ -895,18 +902,82 @@ class SyncEngine:
     @staticmethod
     def _render_daily_todos(todos: List[Dict[str, Any]]) -> str:
         """
-        Renders the Daily app's to-do items (type=2) as a checklist. `level`
-        100 is the app's own indent for a sub-item; anything at 0 is top-level.
+        Renders the Daily app's to-do items (type=2) as a checklist. Older
+        payloads use level 0 for top-level and 100 for sub-items, while newer
+        firmware sends 100 for every top-level item, so indent relative to the
+        shallowest level present.
         """
+        visible = [
+            t for t in sorted(todos, key=_todo_sort_key)
+            if (t.get("content") or "").strip()
+        ]
+        min_level = min((int(t.get("level") or 0) for t in visible), default=0)
         lines = []
-        for t in sorted(todos, key=lambda x: (x.get("createdAt") or "", x.get("id") or 0)):
+        for t in visible:
             content = (t.get("content") or "").strip()
-            if not content:
-                continue
-            indent = "  " if (t.get("level") or 0) >= 100 else ""
+            indent = "  " if int(t.get("level") or 0) > min_level else ""
             checked = "x" if t.get("isFinish") else " "
             lines.append(f"{indent}- [{checked}] {content}")
         return "\n".join(lines)
+
+    def _resolve_daily_todos(
+        self,
+        todos: List[Dict[str, Any]],
+        date_str: str,
+        force: bool = False,
+    ) -> Tuple[str, bool]:
+        """
+        Resolves Daily app to-dos (type=2), downloading and transcribing
+        handwritten items whose text only exists as an ink PNG (`url`) while
+        `content` is empty.
+        """
+        had_failure = False
+        resolved: List[Dict[str, Any]] = []
+
+        for t in sorted(todos, key=_todo_sort_key):
+            content = (t.get("content") or "").strip()
+            img_url = (t.get("url") or "").strip()
+
+            if not content and img_url:
+                local_cache_img = LOCAL_CACHE_DIR / f"daily_todo_{t.get('id')}.png"
+                try:
+                    self.client.download_file(img_url, str(local_cache_img))
+                except Exception as e:
+                    print(f"Error downloading Daily app to-do for {date_str}: {e}")
+                    had_failure = True
+                    continue
+
+                if local_cache_img.exists():
+                    try:
+                        raw = self.ocr.transcribe(
+                            str(local_cache_img),
+                            context_prompt=(
+                                f"Single handwritten to-do item from Viwoods Daily app for {date_str}. "
+                                "Return only the plain task text on one line without bullets or checkboxes."
+                            ),
+                            force=force,
+                        )
+                    except OCRError:
+                        had_failure = True
+                        continue
+
+                    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL)
+                    cleaned = " ".join(line.strip() for line in cleaned.splitlines() if line.strip())
+                    content = re.sub(
+                        r"^(?:[-*•]\s*)?(?:\[[ xX]?\]\s*|[☐☑✓✔]\s*)?",
+                        "",
+                        cleaned,
+                    ).strip()
+                else:
+                    had_failure = True
+                    continue
+
+            if not content:
+                continue
+
+            resolved.append({**t, "content": content})
+
+        return self._render_daily_todos(resolved), had_failure
 
     @_one_sync_at_a_time
     def sync_daily_app(
@@ -995,7 +1066,11 @@ class SyncEngine:
 
             pages_data = []
             page_failed = False
-            todo_block = self._render_daily_todos(entries["todos"])
+            todo_block, todo_failed = self._resolve_daily_todos(
+                entries["todos"], date_str, force=force
+            )
+            if todo_failed:
+                page_failed = True
             if todo_block:
                 pages_data.append({"pageNo": "todo", "local_image_path": "", "transcript": todo_block})
 

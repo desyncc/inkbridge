@@ -4,6 +4,7 @@ Daily app sync: pulls the Viwoods 'Daily' app's pages (type=1) and to-dos
 into the matching daily note.
 """
 
+from viwoods.ocr import OCRError
 from viwoods.sync import SyncEngine
 from viwoods.vault import VIWOODS_START
 
@@ -57,11 +58,13 @@ def make_note_item(id_, date, url="", page_order=1, last_mod=1000, **overrides):
     return item
 
 
-def make_todo_item(id_, date, content, level=0, is_finish=0, last_mod=1000):
+def make_todo_item(id_, date, content, level=0, is_finish=0, last_mod=1000, url="", created_at=None):
+    if created_at is None:
+        created_at = f"2026-09-{id_:02d}" if isinstance(id_, int) else "2026-09-01T09:00:00Z"
     return {
         "id": id_, "date": date, "type": 2, "pageOrder": 0,
-        "content": content, "url": "", "isDelete": 0, "isFinish": is_finish,
-        "lastModifiedTime": last_mod, "level": level, "createdAt": f"2026-09-{id_:02d}",
+        "content": content, "url": url, "isDelete": 0, "isFinish": is_finish,
+        "lastModifiedTime": last_mod, "level": level, "createdAt": created_at,
     }
 
 
@@ -196,3 +199,76 @@ def test_unpadded_api_dates_find_the_padded_daily_note_and_are_recorded(config, 
     # Recorded under the real date, so the next sync leaves it alone.
     assert engine.sync_daily_app(days_back=30) == 0
     assert ocr.calls == 1
+
+
+def test_handwritten_todos_are_downloaded_and_transcribed(config, vault):
+    date_str = "2026-09-16"
+    write_note(vault, date_str)
+
+    class TodoOCR(FakeOCR):
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            return "- [ ] Call dentist\n"
+
+    todos = [
+        make_todo_item(1, date_str, "", url="https://example.com/todo.png"),
+        make_todo_item(2, date_str, "Buy stamps"),
+    ]
+    ocr = TodoOCR()
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=ocr, vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert ocr.calls == 1
+    text = note_path(vault, date_str).read_text(encoding="utf-8")
+    assert "- [ ] Call dentist\n- [ ] Buy stamps" in text
+    assert "- [ ] - [ ]" not in text
+
+
+def test_failed_handwritten_todo_leaves_date_unrecorded_for_retry(config, vault):
+    date_str = "2026-09-17"
+    write_note(vault, date_str)
+
+    class FlakyOCR(FakeOCR):
+        fail = True
+
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            if self.fail:
+                raise OCRError("engine unavailable")
+            return "Pick up parcel"
+
+    todos = [
+        make_todo_item(1, date_str, "", url="https://example.com/todo.png"),
+        make_todo_item(2, date_str, "Send invoice"),
+    ]
+    ocr = FlakyOCR()
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=ocr, vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 0
+    assert f"daily:{date_str}" not in engine.state["notes"]
+    assert f"Daily app: {date_str}" in engine.incomplete
+    assert "- [ ] Send invoice" in note_path(vault, date_str).read_text(encoding="utf-8")
+
+    ocr.fail = False
+    engine.incomplete.clear()
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert f"daily:{date_str}" in engine.state["notes"]
+    text = note_path(vault, date_str).read_text(encoding="utf-8")
+    assert "- [ ] Pick up parcel\n- [ ] Send invoice" in text
+
+
+def test_top_level_todos_all_at_level_100_are_not_indented_as_subitems(config, vault):
+    date_str = "2026-09-18"
+    write_note(vault, date_str)
+
+    todos = [
+        make_todo_item("a1", date_str, "First item", level=100),
+        make_todo_item("a2", date_str, "Second item", level=100),
+        make_todo_item("a3", date_str, "Nested item", level=200),
+    ]
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=FakeOCR(), vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 1
+    text = note_path(vault, date_str).read_text(encoding="utf-8")
+    assert "- [ ] First item\n- [ ] Second item\n  - [ ] Nested item" in text
+

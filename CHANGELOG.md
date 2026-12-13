@@ -26,6 +26,9 @@ All notable changes to InkBridge are listed here. The format follows
   done. A dry run writes nothing, so it never waits.
 - **A long-running daemon starts each sync from the saved state.** It used to keep the state it
   read at startup, so after another sync had done the work it would do it all again.
+- Handwritten to-dos in the Viwoods Daily app (returned by the API with an empty `content` field and
+  an ink PNG `url`) were skipped instead of downloaded and transcribed, and top-level to-dos sent
+  with `level=100` were indented as sub-items after the first line.
 
 ## [1.1.0] - 2026-10-21
 

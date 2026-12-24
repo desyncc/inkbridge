@@ -169,6 +169,49 @@ body {
   transition: width 0.3s ease;
 }
 
+.sync-progress-banner.warning {
+  background: #fffbeb;
+  border-bottom-color: #fde68a;
+  color: #92400e;
+}
+
+.sync-progress-banner.warning .progress-bar-bg {
+  background: #fef3c7;
+}
+
+.sync-progress-banner.warning .progress-bar-fill {
+  background: #f59e0b;
+}
+
+.sync-progress-banner.error {
+  background: #fef2f2;
+  border-bottom-color: #fecaca;
+  color: #991b1b;
+}
+
+.sync-progress-banner.error .progress-bar-bg {
+  background: #fee2e2;
+}
+
+.sync-progress-banner.error .progress-bar-fill {
+  background: #ef4444;
+}
+
+.btn-banner-close {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 1.1rem;
+  line-height: 1;
+  padding: 0 4px;
+  opacity: 0.75;
+}
+
+.btn-banner-close:hover {
+  opacity: 1;
+}
+
 /* Tabs */
 .nav-tabs {
   display: flex;

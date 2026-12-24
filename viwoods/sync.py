@@ -1,12 +1,14 @@
 import functools
+import hashlib
 import inspect
+import json
 import os
 import re
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from .client import ViwoodsClient
+from .client import AuthError, ViwoodsClient
 from .config import Config
 from .jsonstore import read_json, update_json
 from .paths import command, data_path, restrict_permissions
@@ -32,6 +34,46 @@ def _todo_sort_key(item: Dict[str, Any]):
     raw_id = item.get("id")
     id_key = (0, raw_id) if isinstance(raw_id, int) else (1, str(raw_id or ""))
     return (item.get("createdAt") or "", id_key)
+
+
+def _normalize_daily_date(raw: Any) -> Optional[str]:
+    """Normalizes Daily API dates (including unpadded, slashes, or timestamps) to YYYY-MM-DD."""
+    if isinstance(raw, str):
+        token = raw.strip().split("T", 1)[0].split(" ", 1)[0].replace("/", "-")
+        try:
+            return datetime.strptime(token, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return _to_date_str(raw)
+
+
+def _safe_cache_id(raw_id: Any, fallback: Any) -> str:
+    """Produces a filename-safe identifier for local Daily cache files."""
+    text = str(raw_id if raw_id not in (None, "") else fallback)
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text)
+
+
+def _daily_fingerprint(notes: List[Dict[str, Any]], todos: List[Dict[str, Any]]) -> str:
+    """Canonical hash of a date's active Daily items so edits/deletions trigger re-sync."""
+    rows = sorted(
+        (
+            int(it.get("type") or 0),
+            str(it.get("id") or ""),
+            int(it.get("pageOrder") or 0),
+            int(it.get("isFinish") or 0),
+            int(it.get("level") or 0),
+            it.get("lastModifiedTime") or 0,
+            str(it.get("updatedAt") or ""),
+            str(it.get("content") or ""),
+            str(it.get("url") or ""),
+            str(it.get("remark") or ""),
+            str(it.get("remarkUrl") or ""),
+        )
+        for it in notes + todos
+    )
+    return hashlib.sha256(
+        json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 EMPTY_STATE = {"notes": {}, "last_full_sync": None}
@@ -108,6 +150,8 @@ class SyncEngine:
         self.held_back: List[Dict[str, Any]] = []
         # Notes dropped from the state by this run, erased from the file on save.
         self._removed_notes: set = set()
+        # True while sync_daily_app is being invoked as a sub-step of sync_all.
+        self._in_sync_all: bool = False
 
         LOCAL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         restrict_permissions(LOCAL_CACHE_DIR, 0o700)  # page scans of your handwriting
@@ -660,7 +704,11 @@ class SyncEngine:
         if wanted is None:
             if progress_cb:
                 progress_cb("Syncing Daily app...", 0.9)
-            daily_synced = self.sync_daily_app(force=force, progress_cb=progress_cb, dry_run=dry_run)
+            self._in_sync_all = True
+            try:
+                daily_synced = self.sync_daily_app(force=force, progress_cb=progress_cb, dry_run=dry_run)
+            finally:
+                self._in_sync_all = False
             total_synced += daily_synced
             details["Daily"] = daily_synced
 
@@ -902,22 +950,24 @@ class SyncEngine:
     @staticmethod
     def _render_daily_todos(todos: List[Dict[str, Any]]) -> str:
         """
-        Renders the Daily app's to-do items (type=2) as a checklist. Older
-        payloads use level 0 for top-level and 100 for sub-items, while newer
-        firmware sends 100 for every top-level item, so indent relative to the
-        shallowest level present.
+        Renders the Daily app's to-do items (type=2) as a flat checklist.
+        `level` is the app's priority field (0 important, 1 urgent, 2 normal,
+        100 none), not sub-item indentation. Optional remarks are indented
+        under their to-do line.
         """
-        visible = [
-            t for t in sorted(todos, key=_todo_sort_key)
-            if (t.get("content") or "").strip()
-        ]
-        min_level = min((int(t.get("level") or 0) for t in visible), default=0)
         lines = []
-        for t in visible:
+        for t in sorted(todos, key=_todo_sort_key):
             content = (t.get("content") or "").strip()
-            indent = "  " if int(t.get("level") or 0) > min_level else ""
+            if not content:
+                continue
             checked = "x" if t.get("isFinish") else " "
-            lines.append(f"{indent}- [{checked}] {content}")
+            lines.append(f"- [{checked}] {content}")
+            remark = (t.get("remark") or "").strip()
+            if remark:
+                for remark_line in remark.splitlines():
+                    cleaned = remark_line.strip()
+                    if cleaned:
+                        lines.append(f"  {cleaned}")
         return "\n".join(lines)
 
     def _resolve_daily_todos(
@@ -929,17 +979,18 @@ class SyncEngine:
         """
         Resolves Daily app to-dos (type=2), downloading and transcribing
         handwritten items whose text only exists as an ink PNG (`url`) while
-        `content` is empty.
+        `content` is empty, as well as handwritten remarks (`remarkUrl`).
         """
         had_failure = False
         resolved: List[Dict[str, Any]] = []
 
-        for t in sorted(todos, key=_todo_sort_key):
+        for idx, t in enumerate(sorted(todos, key=_todo_sort_key), start=1):
             content = (t.get("content") or "").strip()
             img_url = (t.get("url") or "").strip()
+            safe_id = _safe_cache_id(t.get("id"), idx)
 
             if not content and img_url:
-                local_cache_img = LOCAL_CACHE_DIR / f"daily_todo_{t.get('id')}.png"
+                local_cache_img = LOCAL_CACHE_DIR / f"daily_todo_{safe_id}.png"
                 try:
                     self.client.download_file(img_url, str(local_cache_img))
                 except Exception as e:
@@ -975,7 +1026,33 @@ class SyncEngine:
             if not content:
                 continue
 
-            resolved.append({**t, "content": content})
+            remark = (t.get("remark") or "").strip()
+            remark_url = (t.get("remarkUrl") or "").strip()
+            if not remark and remark_url:
+                local_remark_img = LOCAL_CACHE_DIR / f"daily_todo_remark_{safe_id}.png"
+                try:
+                    self.client.download_file(remark_url, str(local_remark_img))
+                except Exception as e:
+                    print(f"Error downloading Daily app to-do remark for {date_str}: {e}")
+                    had_failure = True
+                else:
+                    if local_remark_img.exists():
+                        try:
+                            raw_remark = self.ocr.transcribe(
+                                str(local_remark_img),
+                                context_prompt=(
+                                    f"Handwritten note/remark for a to-do item from Viwoods Daily app for {date_str}. "
+                                    "Return only the plain note text."
+                                ),
+                                force=force,
+                            )
+                            remark = re.sub(r"<think>.*?</think>", "", raw_remark or "", flags=re.DOTALL).strip()
+                        except OCRError:
+                            had_failure = True
+                    else:
+                        had_failure = True
+
+            resolved.append({**t, "content": content, "remark": remark})
 
         return self._render_daily_todos(resolved), had_failure
 
@@ -998,55 +1075,84 @@ class SyncEngine:
         if not dry_run:
             self.vault.require_exists()
 
+        if not self._in_sync_all:
+            self.planned = []
+            self.incomplete = []
+            self.removed = []
+            self.vault.begin_run()
+
         if days_back is None:
             days_back = getattr(self.config, "daily_app_days_back", 30)
 
-        end = datetime.now()
-        start = end - timedelta(days=max(0, days_back))
+        now = datetime.now()
+        start = now - timedelta(days=max(0, days_back))
+        end = now + timedelta(days=1)
         start_str, end_str = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
 
         if progress_cb:
             progress_cb(f"Scanning Daily app entries ({start_str} to {end_str})...", 0.05)
 
+        notes_ok = True
+        todos_ok = True
         try:
             note_items = self.client.get_daily_list(start_str, end_str, app_type=1)
+        except AuthError:
+            raise
         except Exception as e:
             print(f"Error fetching Daily app pages: {e}")
+            self.incomplete.append(f"Daily app pages (fetch failed: {e})")
+            notes_ok = False
             note_items = []
+
         try:
             todo_items = self.client.get_daily_list(start_str, end_str, app_type=2)
+        except AuthError:
+            raise
         except Exception as e:
             print(f"Error fetching Daily app to-dos: {e}")
+            self.incomplete.append(f"Daily app to-dos (fetch failed: {e})")
+            todos_ok = False
             todo_items = []
-
-        # The API sometimes sends unpadded dates (2026-10-1), which would
-        # never match the padded daily note's file name.
-        def padded(date: str) -> str:
-            try:
-                return datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d")
-            except ValueError:
-                return date
 
         by_date: Dict[str, Dict[str, list]] = {}
         for it in note_items:
-            if it.get("isDelete") or not it.get("date"):
+            if it.get("isDelete"):
                 continue
-            by_date.setdefault(padded(it["date"]), {"notes": [], "todos": []})["notes"].append(it)
+            date_str = _normalize_daily_date(it.get("date"))
+            if not date_str:
+                continue
+            by_date.setdefault(date_str, {"notes": [], "todos": []})["notes"].append(it)
         for it in todo_items:
-            if it.get("isDelete") or not it.get("date"):
+            if it.get("isDelete"):
                 continue
-            by_date.setdefault(padded(it["date"]), {"notes": [], "todos": []})["todos"].append(it)
+            date_str = _normalize_daily_date(it.get("date"))
+            if not date_str:
+                continue
+            by_date.setdefault(date_str, {"notes": [], "todos": []})["todos"].append(it)
 
+        create_missing = getattr(self.config, "create_missing_daily_notes", False)
         synced = 0
+
         for date_str, entries in sorted(by_date.items()):
             cache_key = f"daily:{date_str}"
-            cached_mod = self.state["notes"].get(cache_key, {}).get("last_modified", 0)
+            cached_entry = self.state["notes"].get(cache_key, {})
+            cached_mod = cached_entry.get("last_modified", 0)
+            cached_fp = cached_entry.get("fingerprint")
             latest_mod = max(
                 (it.get("lastModifiedTime") or 0 for it in entries["notes"] + entries["todos"]),
                 default=0
             )
+            current_fp = _daily_fingerprint(entries["notes"], entries["todos"])
 
-            if not force and cached_mod and latest_mod and latest_mod <= cached_mod:
+            if not force:
+                if cached_fp is not None:
+                    if cached_fp == current_fp:
+                        continue
+                elif cached_mod and latest_mod and latest_mod <= cached_mod:
+                    continue
+
+            if not create_missing and self.vault.find_daily_note(date_str) is None:
+                self.vault.skipped_dates.add(date_str)
                 continue
 
             if dry_run:
@@ -1055,10 +1161,10 @@ class SyncEngine:
                     "name": f"Daily app: {date_str}",
                     "folder": "Daily",
                     "app_type": "daily",
-                    "reason": "new" if not cached_mod else "modified",
+                    "reason": "new" if not cached_entry else "modified",
                 })
                 if progress_cb:
-                    progress_cb(f"Would sync Daily app entry: {date_str}", 1.0)
+                    progress_cb(f"Would sync Daily app entry: {date_str}", 0.5)
                 continue
 
             if progress_cb:
@@ -1074,13 +1180,18 @@ class SyncEngine:
             if todo_block:
                 pages_data.append({"pageNo": "todo", "local_image_path": "", "transcript": todo_block})
 
-            for it in sorted(entries["notes"], key=lambda x: x.get("pageOrder") or 0):
+            sorted_notes = sorted(
+                entries["notes"],
+                key=lambda x: (int(x.get("pageOrder") or 0), str(x.get("id") or "")),
+            )
+            for page_no, it in enumerate(sorted_notes, start=1):
                 img_url = it.get("url")
                 transcript = (it.get("content") or "").strip()
                 local_img_path = ""
+                safe_id = _safe_cache_id(it.get("id"), page_no)
 
                 if img_url:
-                    local_cache_img = LOCAL_CACHE_DIR / f"daily_{it.get('id')}.png"
+                    local_cache_img = LOCAL_CACHE_DIR / f"daily_{safe_id}.png"
                     # This date changed since the last sync, so fetch fresh
                     # copies (see sync_notebook).
                     try:
@@ -1091,7 +1202,7 @@ class SyncEngine:
 
                     if local_cache_img.exists():
                         dest_name = self.vault.attachment_filename(
-                            f"Daily {date_str}", str(it.get("id")), it.get("pageOrder") or 1
+                            f"Daily {date_str}", safe_id, page_no
                         )
                         local_img_path = self.vault.save_attachment(str(local_cache_img), dest_name)
                         if not transcript:
@@ -1107,12 +1218,17 @@ class SyncEngine:
                         page_failed = True
 
                 pages_data.append({
-                    "pageNo": it.get("pageOrder") or 1,
+                    "pageNo": page_no,
                     "local_image_path": local_img_path,
                     "transcript": transcript
                 })
 
             if not pages_data:
+                if page_failed:
+                    self.ocr.flush_cache()
+                    self.incomplete.append(f"Daily app: {date_str}")
+                    print(f"Daily app entry {date_str}: a page could not be downloaded or "
+                          f"transcribed; it will be retried on the next sync.")
                 continue
 
             inferred_tasks = None
@@ -1144,10 +1260,22 @@ class SyncEngine:
                       f"transcribed; it will be retried on the next sync.")
                 continue
 
+            new_attachments = [
+                os.path.basename(p["local_image_path"])
+                for p in pages_data
+                if p.get("local_image_path")
+            ]
+            old_attachments = cached_entry.get("attachments") or []
+            stale_attachments = [name for name in old_attachments if name not in new_attachments]
+            if stale_attachments:
+                self.vault.remove_attachment_files(stale_attachments)
+
             self.state["notes"][cache_key] = {
                 "name": f"Daily app: {date_str}",
                 "app_type": "daily",
                 "last_modified": latest_mod,
+                "fingerprint": current_fp,
+                "attachments": new_attachments,
                 "pages_count": len(pages_data),
                 "synced_at": datetime.now().isoformat()
             }
@@ -1157,6 +1285,44 @@ class SyncEngine:
             synced += 1
 
             if progress_cb:
-                progress_cb(f"Finished Daily app entry: {date_str}", 1.0)
+                progress_cb(f"Finished Daily app entry: {date_str}", 0.95)
+
+        if notes_ok and todos_ok and getattr(self.config, "remove_deleted_notebooks", True):
+            for cache_key, entry in list(self.state["notes"].items()):
+                if entry.get("app_type") != "daily" or not cache_key.startswith("daily:"):
+                    continue
+                date_str = cache_key.split(":", 1)[1]
+                if not (start_str <= date_str <= end_str) or date_str in by_date:
+                    continue
+                item_info = {"uuid": cache_key, "name": f"Daily app: {date_str}", "folder": "Daily"}
+                if dry_run:
+                    self.planned.append({**item_info, "app_type": "daily", "reason": "deleted"})
+                    continue
+                self.vault.remove_daily_block(date_str, uuid="daily-app")
+                self.vault.remove_attachment_files(entry.get("attachments") or [])
+                del self.state["notes"][cache_key]
+                self._dirty_notes.discard(cache_key)
+                self._removed_notes.add(cache_key)
+                self._save_state()
+                self.removed.append(item_info)
+
+        if not self._in_sync_all and progress_cb:
+            verb = "would be updated" if dry_run else "updated"
+            if dry_run:
+                updated_count = sum(1 for p in self.planned if p.get("reason") != "deleted")
+                removed_count = sum(1 for p in self.planned if p.get("reason") == "deleted")
+            else:
+                updated_count = synced
+                removed_count = len(self.removed)
+            summary = f"Daily sync completed! {updated_count} entry/entries {verb}."
+            if removed_count:
+                rverb = "would be removed" if dry_run else "removed"
+                summary += f" {removed_count} deleted on the device, {rverb} from the vault."
+            if self.incomplete:
+                summary += f" {len(self.incomplete)} incomplete, will retry next sync."
+            if self.vault.skipped_dates:
+                summary += (f" {len(self.vault.skipped_dates)} date(s) had no daily note "
+                            f"to fill in (create_missing_daily_notes is off).")
+            progress_cb(summary, 1.0)
 
         return synced

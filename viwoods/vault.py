@@ -371,6 +371,27 @@ class ObsidianVault:
                 removed.append(path)
         return removed
 
+    def remove_attachment_files(self, filenames: Iterable[str]) -> List[Path]:
+        """Removes specific attachment files by basename inside attachments_dir."""
+        if not self.attachments_dir.is_dir():
+            return []
+        removed = []
+        for raw_name in filenames:
+            if not raw_name or not isinstance(raw_name, str):
+                continue
+            name = os.path.basename(raw_name)
+            if name != raw_name or name in (".", ".."):
+                continue
+            path = self.attachments_dir / name
+            if path.is_file():
+                try:
+                    path.unlink()
+                except OSError as e:
+                    print(f"Could not remove {path}: {e}")
+                    continue
+                removed.append(path)
+        return removed
+
     def mirror_notebook(
         self,
         rel_folder_path: str,
@@ -656,6 +677,32 @@ class ObsidianVault:
         self._block_index[uuid] = {keep} if keep else set()
         return changed
 
+    def remove_daily_block(self, date_str: str, uuid: str = "daily-app") -> Optional[Path]:
+        """
+        Removes `uuid`'s sub-blocks (transcript and tasks) from ONLY the daily
+        note for `date_str`. Safe for shared block ids like "daily-app".
+        """
+        path = self.find_daily_note(date_str)
+        if path is None:
+            return None
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        newline = "\r\n" if b"\r\n" in raw else "\n"
+        content = _normalize_legacy_markers(raw.decode("utf-8").replace("\r\n", "\n"))
+        new_content = _remove_from_region(
+            content, VIWOODS_TASKS_START, VIWOODS_TASKS_END, uuid, drop_if_empty=True)
+        new_content = _remove_from_region(
+            new_content, VIWOODS_START, VIWOODS_END, uuid, drop_if_empty=False)
+        if new_content != content:
+            with open(path, "w", encoding="utf-8", newline=newline) as f:
+                f.write(new_content)
+            if self._block_index is not None:
+                self._block_index.get(uuid, set()).discard(path)
+            return path
+        return None
+
     def describe_daily_notes(self) -> Dict[str, str]:
         """Where daily notes are looked for, and which setting decided it."""
         folder = self.daily_dir.relative_to(self.vault_dir).as_posix()
@@ -674,26 +721,34 @@ class ObsidianVault:
         """
         dt = datetime.strptime(date_str, "%Y-%m-%d")
         if self.daily_settings:
-            return self.daily_dir / f"{format_moment(dt, self.daily_settings.format)}.md"
+            rel = format_moment(dt, self.daily_settings.format).lstrip("/\\")
+            return self.daily_dir / f"{rel}.md"
         return self.daily_dir / dt.strftime("%B") / f"{date_str}.md"
 
     def find_daily_note(self, date_str: str) -> Optional[Path]:
         """
         Finds the existing daily note for `date_str`: where daily_note_path
-        says it belongs, then <daily>/YYYY-MM-DD.md, then a YYYY-MM-DD.md
+        says it belongs, then <daily>/YYYY-MM-DD.md, then a matching filename
         anywhere below <daily> (e.g. notes from before a format change).
         The mirror folder and hidden folders (.obsidian, .trash) are skipped,
         since a mirrored notebook named by date is not a daily note.
         """
         filename = f"{date_str}.md"
         candidates = [self.daily_dir / filename]
+        expected: Optional[Path] = None
         try:
-            candidates.insert(0, self.daily_note_path(date_str))
+            expected = self.daily_note_path(date_str)
+            candidates.insert(0, expected)
         except ValueError:
             pass
         for candidate in candidates:
             if candidate.is_file():
                 return candidate
+
+        if expected is not None and expected.name != filename:
+            found = next(self._iter_daily_notes(expected.name), None)
+            if found is not None:
+                return found
 
         return next(self._iter_daily_notes(filename), None)
 
@@ -734,7 +789,7 @@ class ObsidianVault:
         try:
             dt = datetime.strptime(date_str, "%Y-%m-%d")
         except ValueError:
-            dt = datetime.now()
+            return None
 
         month_dir = self.daily_dir / dt.strftime("%B")  # e.g., "September"
         target_note = self.find_daily_note(date_str) or (

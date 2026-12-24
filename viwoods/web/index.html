@@ -73,7 +73,10 @@
     <div id="syncProgressBanner" class="sync-progress-banner hidden">
       <div class="progress-info">
         <span id="syncProgressMessage">Syncing...</span>
-        <span id="syncProgressPercent">0%</span>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span id="syncProgressPercent">0%</span>
+          <button id="btnDismissSyncBanner" class="btn-banner-close hidden" type="button" title="Dismiss" aria-label="Dismiss">×</button>
+        </div>
       </div>
       <div class="progress-bar-bg">
         <div id="syncProgressBar" class="progress-bar-fill" style="width: 0%;"></div>

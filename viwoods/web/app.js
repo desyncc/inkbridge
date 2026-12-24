@@ -259,6 +259,7 @@ function getCategoryIcon(appType) {
     case 4: return "🧠";
     case 5: return "📅";
     case 6: return "💡";
+    case "daily": return "📅";
     default: return "📁";
   }
 }
@@ -271,7 +272,9 @@ async function loadNotes() {
     const res = await fetch("/api/notes");
     const data = await res.json();
     const notes = data.notes || {};
-    const uuids = Object.keys(notes);
+    const uuids = Object.keys(notes).filter(
+      uuid => !uuid.startsWith("daily:") && (notes[uuid] || {}).app_type !== "daily"
+    );
 
     countEl.textContent = uuids.length;
     if (uuids.length === 0) {
@@ -461,6 +464,12 @@ function bindEvents() {
   document.getElementById("btnSyncJournals").addEventListener("click", () => startSync("journals"));
   document.getElementById("btnSyncDaily").addEventListener("click", () => startSync("daily"));
   document.getElementById("btnRefreshTree").addEventListener("click", () => loadTree());
+  const btnDismissBanner = document.getElementById("btnDismissSyncBanner");
+  if (btnDismissBanner) {
+    btnDismissBanner.addEventListener("click", () => {
+      document.getElementById("syncProgressBanner").classList.add("hidden");
+    });
+  }
 
   // Page Controls in Studio
   document.getElementById("btnPrevPage").addEventListener("click", () => {
@@ -509,8 +518,10 @@ async function startSync(scope, confirmDeletions = false) {
   const pct = document.getElementById("syncProgressPercent");
   const bar = document.getElementById("syncProgressBar");
   const syncIcon = document.getElementById("syncIcon");
+  const dismissBtn = document.getElementById("btnDismissSyncBanner");
 
-  banner.classList.remove("hidden");
+  banner.classList.remove("hidden", "warning", "error");
+  if (dismissBtn) dismissBtn.classList.add("hidden");
   syncIcon.classList.add("spin");
 
   try {
@@ -573,14 +584,32 @@ function pollSyncProgress() {
         clearInterval(syncPollingTimer);
         syncPollingTimer = null;
         syncIcon.classList.remove("spin");
-        setTimeout(() => { banner.classList.add("hidden"); }, 3500);
+
+        const res = status.last_result || {};
+        const skipped = res.skipped_dates || [];
+        const incomplete = res.incomplete || [];
+        const held = res.held_back || [];
+        const dismissBtn = document.getElementById("btnDismissSyncBanner");
+
+        if (status.error) {
+          banner.classList.remove("warning");
+          banner.classList.add("error");
+          if (dismissBtn) dismissBtn.classList.remove("hidden");
+        } else if (skipped.length || incomplete.length || held.length) {
+          banner.classList.remove("error");
+          banner.classList.add("warning");
+          if (dismissBtn) dismissBtn.classList.remove("hidden");
+        } else {
+          banner.classList.remove("warning", "error");
+          if (dismissBtn) dismissBtn.classList.add("hidden");
+          setTimeout(() => { banner.classList.add("hidden"); }, 3500);
+        }
 
         // Refresh views
         loadStatus();
         loadNotes();
 
-        const held = (status.last_result || {}).held_back || [];
-        if (held.length) offerHeldBackDeletions(held, status.last_result.scope || "all");
+        if (held.length) offerHeldBackDeletions(held, res.scope || "all");
       }
     } catch (err) {
       clearInterval(syncPollingTimer);

@@ -128,9 +128,25 @@ def check_vault(cfg: Config) -> List[Check]:
     else:
         checks.append(Check("Obsidian vault", OK, str(path)))
     try:
-        daily = ObsidianVault(cfg).describe_daily_notes()
+        vault_obj = ObsidianVault(cfg)
+        daily = vault_obj.describe_daily_notes()
         where = "Obsidian's Daily notes settings" if daily["source"] == "obsidian" else "daily_folder in config"
-        checks.append(Check("Daily notes", INFO, f"{daily['folder'] or '(vault root)'} ({where})"))
+        folder_label = daily["folder"] or "(vault root)"
+        create_label = "on" if cfg.create_missing_daily_notes else "off"
+        if not vault_obj.daily_dir.is_dir() and not cfg.create_missing_daily_notes:
+            checks.append(Check(
+                "Daily notes",
+                WARN,
+                f"{folder_label} does not exist yet and create_missing_daily_notes is off, so Daily entries will be skipped",
+                "Create that folder, point daily_folder at your real daily notes folder, "
+                "configure Obsidian's Daily notes / Periodic Notes plugin, or turn on create_missing_daily_notes",
+            ))
+        else:
+            checks.append(Check(
+                "Daily notes",
+                INFO,
+                f"{folder_label} ({where}; create missing: {create_label})",
+            ))
     except Exception:
         pass
     return checks

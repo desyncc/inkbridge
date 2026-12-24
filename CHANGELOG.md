@@ -16,6 +16,15 @@ All notable changes to InkBridge are listed here. The format follows
   nothing changes for LM Studio. The dashboard's Settings tab gets the URL, model and key fields
   (the key is write-only, like the others), `doctor` checks the endpoint with the key, and the key
   is kept out of `doctor` output.
+- **Periodic Notes plugin and default core Daily notes detection.** `obsidian_daily_notes` now
+  checks an enabled Periodic Notes plugin (`.obsidian/plugins/periodic-notes/data.json`) first,
+  then Obsidian's core Daily notes plugin (including its vault-root `YYYY-MM-DD` default when enabled
+  without `daily-notes.json`), and ignores stale `daily-notes.json` when core Daily notes is disabled.
+- **`daily --dry-run` and Daily diagnostics in `doctor`.** `companion.py daily --dry-run` previews
+  Daily updates, deletions, and skipped dates without downloading or writing, and `doctor` warns
+  when the resolved Daily folder doesn't exist yet with `create_missing_daily_notes` off.
+- **Daily app to-do remarks.** Typed `remark` text and handwritten `remarkUrl` images on Daily
+  to-dos are now downloaded/transcribed and rendered as indented lines beneath the task.
 
 ### Fixed
 
@@ -27,8 +36,20 @@ All notable changes to InkBridge are listed here. The format follows
 - **A long-running daemon starts each sync from the saved state.** It used to keep the state it
   read at startup, so after another sync had done the work it would do it all again.
 - Handwritten to-dos in the Viwoods Daily app (returned by the API with an empty `content` field and
-  an ink PNG `url`) were skipped instead of downloaded and transcribed, and top-level to-dos sent
-  with `level=100` were indented as sub-items after the first line.
+  an ink PNG `url`) were skipped instead of downloaded and transcribed.
+- Daily app to-do `level` values (which are priority levels `0`/`1`/`2`/`100`, not nesting) falsely
+  indented tasks as sub-items; Daily to-dos now render as flat checkboxes.
+- Daily app sync now detects edits, check-offs, and deletions via a per-date fingerprint (even when
+  `lastModifiedTime` doesn't advance), removes the `daily-app` block/attachments/state when a synced
+  date within the window has all items deleted (respecting `remove_deleted_notebooks`), checks for
+  missing daily notes before downloading or running OCR, queries through tomorrow for timezone drift,
+  and numbers 0-based `pageOrder` pages uniquely (`1`, `2`, ...).
+- Daily API fetch errors are no longer silently swallowed as "0 synced" (`AuthError` is re-raised,
+  other fetch errors are recorded in `incomplete`, and `data: null` responses are handled safely).
+- The web dashboard no longer lists `daily:*` state entries in the OCR Studio sidebar (avoiding a
+  422 preview error), `/api/preview/daily:...` returns a clear 400 message, the server preserves the
+  real sync summary instead of overwriting it with `"Completed"`, and the banner keeps warning/error
+  summaries visible until dismissed.
 
 ## [1.1.0] - 2026-10-21
 

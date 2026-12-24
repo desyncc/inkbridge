@@ -34,7 +34,7 @@ And the dashboard puts the ink beside the extracted text, so you can check a tra
 
 - **📂 1:1 Directory Mirroring**: Preserves your tablet's exact folder tree (`Paper`, `Journals`, `Meeting`, `Knowledge Base`, etc.) inside your vault under `99 - Viwoods/`. Move or rename a notebook on the tablet and its note follows; delete one and its note, images and daily-note copies are removed (see `remove_deleted_notebooks`). Deletions are applied by full syncs (`sync`, the dashboard's Sync all / Paper), not by a single-folder or journals-only sync.
 - **✍️ Marker-Delimited Daily Journal Sync**: Detects dated notebooks (e.g. `2026-09-02`) or items in your `Journals` folder and updates the matching daily note.
-  - **Uses your Obsidian Daily notes settings.** If the vault's Daily notes core plugin has settings (`.obsidian/daily-notes.json`), InkBridge uses the same folder, date format and template, so notes are found and created exactly where Obsidian puts them. `companion.py status` shows what it detected.
+  - **Uses your Obsidian Daily notes settings.** If the vault uses the **Periodic Notes** plugin (`.obsidian/plugins/periodic-notes/data.json`) or Obsidian's Daily notes core plugin (`.obsidian/daily-notes.json`, or its vault-root `YYYY-MM-DD` default when enabled), InkBridge uses the same folder, date format and template, so notes are found and created exactly where Obsidian puts them. `companion.py status` shows what it detected.
   - Without them, it looks for `YYYY-MM-DD.md` in `<daily_folder>/<Month>/`, directly in `<daily_folder>/`, or anywhere below it (e.g. a `YYYY/MM/` layout).
   - A notebook with a date in its name goes to that day. An undated one in your `Journals` folder goes to the day it was created and stays there when you edit it later. Renaming a dated notebook moves its block to the new day and removes it from the old one.
   - Missing daily notes are left alone by default, so a first sync doesn't create weeks of notes you didn't ask for. Set `create_missing_daily_notes` to `true` to have them created: with Obsidian's settings, at its path and from its template (`{{date}}`, `{{title}}`, `{{time}}`, `{{date:FORMAT}}`, `{{yesterday}}` and `{{tomorrow}}` are filled in; Templater code isn't run); otherwise at `<daily_folder>/<Month>/YYYY-MM-DD.md`.
@@ -44,7 +44,7 @@ And the dashboard puts the ink beside the extracted text, so you can check a tra
   - Markers use Obsidian's native `%% %%` comment syntax: invisible in Reading view, and shown dimmed in the editor, where they mark the part InkBridge owns. Notes written before this change carry old `<!-- -->` markers, which are upgraded in place the next time that note is synced.
   - A note that has the heading but no markers (written by an older version) is migrated on the next sync: the markers are inserted after the heading and the block ends at the next heading of any level or the next `---`.
   - Includes both high-resolution page image embeds and transcribed text.
-- **☑️ Viwoods Daily App Sync**: pulls the tablet's separate **Daily** app (its own cloud resource, not part of the Paper/Meeting/... folder tree) — each date's page scan and to-dos land in a `daily-app` sub-block in the same daily note, right alongside any notebook-driven journal content. `daily_app_days_back` controls how far back it looks; runs as part of a full sync or on its own via `companion.py daily` / **Sync Daily App** in the dashboard.
+- **☑️ Viwoods Daily App Sync**: pulls the tablet's separate **Daily** app (its own cloud resource, not part of the Paper/Meeting/... folder tree) — each date's page scan, to-dos (as flat checkboxes, with optional typed or handwritten remarks), and deletions land in a `daily-app` sub-block in the same daily note, right alongside any notebook-driven journal content. `daily_app_days_back` controls how far back it looks (and queries through tomorrow to cover timezone drift); runs as part of a full sync or on its own via `companion.py daily` / **Sync Daily App** in the dashboard.
 - **🔍 Multi-Engine OCR Pipeline**:
   - **Ollama Vision (default)**: local vision LLMs (e.g. `qwen3.5:9b`, `qwen2.5-vl-7b-instruct`) via native `/api/chat`. Zero cloud dependencies.
   - **Google Gemini Vision**: multimodal cloud transcription via a Google AI Studio API key (`gemini-3.8-flash` by default).
@@ -221,7 +221,7 @@ default:
 | `vault_mirror_folder` | Folder in the vault holding the 1:1 cloud mirror. |
 | `vault_attachments_folder` | Where page PNGs and recordings are written. |
 | `daily_folder` | Folder containing your daily notes. Not used when Obsidian's Daily notes settings are (see `obsidian_daily_notes`). |
-| `obsidian_daily_notes` | Use the folder, date format and template from the vault's Obsidian Daily notes settings (`.obsidian/daily-notes.json`) when it has them. On for new installs; config files from before this setting existed keep using `daily_folder` until it's switched on. Month and weekday names are English, whatever Obsidian's app language. |
+| `obsidian_daily_notes` | Use the folder, date format and template from the vault's enabled Periodic Notes plugin (`.obsidian/plugins/periodic-notes/data.json`) or Obsidian Daily notes core plugin (`.obsidian/daily-notes.json`, or its vault-root `YYYY-MM-DD` default when enabled). On for new installs; config files from before this setting existed keep using `daily_folder` until it's switched on. Month and weekday names are English, whatever Obsidian's app language. |
 | `daily_heading` | Heading in a daily note under which the marked block is injected. |
 | `create_missing_daily_notes` | Create the daily note when none exists for that date: where Obsidian's Daily notes settings put it (from its template), or at `<daily_folder>/<Month>/YYYY-MM-DD.md` without them. Off by default: a date with no note is skipped (and listed after the sync) so Obsidian's own daily-note template creates it, and the next sync fills it in. Config files from before this setting existed keep the old behavior (`true`). |
 | `day_first` | How to read a notebook named like `04-05-2026`: `false` (default) is April 5, `true` is 4 May. Names that can only be read one way, like `13-04-2026`, are always read correctly. |
@@ -314,6 +314,9 @@ Finds your `Journals` folder in Paper and updates the matching daily notes.
 ```bash
 # Pull the last 30 days of Daily app pages and to-dos (default: daily_app_days_back)
 python companion.py daily
+
+# Preview what Daily sync would update, remove, or skip
+python companion.py daily --dry-run
 
 # Custom window, forced re-transcription
 python companion.py daily --days 60 --force --engine ollama

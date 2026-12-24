@@ -35,25 +35,75 @@ class DailyNoteSettings:
     template: str = ""
 
 
-def read_daily_note_settings(vault_dir: Path) -> Optional[DailyNoteSettings]:
-    """The vault's Daily notes settings, or None if it has none (or they're unreadable)."""
-    path = Path(vault_dir) / ".obsidian" / "daily-notes.json"
+def _read_json(path: Path):
+    """Reads a JSON file, returning None if it is missing or unreadable."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict):
+
+
+def _text(data: dict, key: str) -> str:
+    value = data.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _normalize_settings(data: dict) -> DailyNoteSettings:
+    return DailyNoteSettings(
+        folder=_text(data, "folder").strip("/\\"),
+        format=_text(data, "format").lstrip("/\\") or DEFAULT_FORMAT,
+        template=_text(data, "template"),
+    )
+
+
+def _is_periodic_notes_enabled(obsidian_dir: Path) -> bool:
+    plugins = _read_json(obsidian_dir / "community-plugins.json")
+    if isinstance(plugins, list):
+        return "periodic-notes" in plugins
+    return True
+
+
+def _core_daily_notes_state(obsidian_dir: Path) -> Optional[bool]:
+    core = _read_json(obsidian_dir / "core-plugins.json")
+    if isinstance(core, dict):
+        return bool(core["daily-notes"]) if "daily-notes" in core else None
+    if isinstance(core, list):
+        return "daily-notes" in core
+    return None
+
+
+def read_daily_note_settings(vault_dir: Path) -> Optional[DailyNoteSettings]:
+    """
+    The vault's Daily notes settings, or None if it has none (or they're unreadable).
+
+    Checks the Periodic Notes plugin first when enabled, then Obsidian's core
+    Daily notes plugin (including its vault-root YYYY-MM-DD default when enabled
+    without a daily-notes.json file).
+    """
+    obsidian_dir = Path(vault_dir) / ".obsidian"
+
+    if _is_periodic_notes_enabled(obsidian_dir):
+        periodic = _read_json(obsidian_dir / "plugins" / "periodic-notes" / "data.json")
+        if (
+            isinstance(periodic, dict)
+            and isinstance(periodic.get("daily"), dict)
+            and periodic["daily"].get("enabled") is True
+        ):
+            return _normalize_settings(periodic["daily"])
+
+    core_state = _core_daily_notes_state(obsidian_dir)
+    if core_state is False:
         return None
 
-    def text(key: str) -> str:
-        value = data.get(key)
-        return value.strip() if isinstance(value, str) else ""
+    daily_path = obsidian_dir / "daily-notes.json"
+    if daily_path.exists():
+        data = _read_json(daily_path)
+        return _normalize_settings(data) if isinstance(data, dict) else None
 
-    return DailyNoteSettings(
-        folder=text("folder").strip("/"),
-        format=text("format") or DEFAULT_FORMAT,
-        template=text("template"),
-    )
+    if core_state is True:
+        return DailyNoteSettings("", DEFAULT_FORMAT, "")
+
+    return None
 
 
 def _ordinal(n: int) -> str:

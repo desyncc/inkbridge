@@ -4,6 +4,12 @@ Daily app sync: pulls the Viwoods 'Daily' app's pages (type=1) and to-dos
 into the matching daily note.
 """
 
+from datetime import datetime, timedelta
+
+import pytest
+
+import viwoods.sync as sync_module
+from viwoods.client import AuthError
 from viwoods.ocr import OCRError
 from viwoods.sync import SyncEngine
 from viwoods.vault import VIWOODS_START
@@ -11,15 +17,33 @@ from viwoods.vault import VIWOODS_START
 from conftest import DAILY_HEADING as HEADING
 
 
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    """Give each Daily test its own sync state, cache, and run lock."""
+    monkeypatch.setattr(sync_module, "STATE_FILE", tmp_path / "sync_state.json")
+    monkeypatch.setattr(sync_module, "LOCAL_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(sync_module, "RUN_LOCK_FILE", tmp_path / "sync_run.lock")
+
+
 class FakeClient:
-    def __init__(self, notes=None, todos=None):
+    def __init__(self, notes=None, todos=None, note_error=None, todo_error=None):
         self._notes = notes or []
         self._todos = todos or []
+        self._note_error = note_error
+        self._todo_error = todo_error
+        self.calls = []
+        self.downloads = 0
 
     def get_daily_list(self, start_date, end_date, app_type=1):
+        self.calls.append((start_date, end_date, app_type))
+        if app_type == 1 and self._note_error:
+            raise self._note_error
+        if app_type == 2 and self._todo_error:
+            raise self._todo_error
         return self._notes if app_type == 1 else self._todos
 
     def download_file(self, url, target_path):
+        self.downloads += 1
         with open(target_path, "wb") as f:
             f.write(b"fake-png")
         return True
@@ -58,13 +82,17 @@ def make_note_item(id_, date, url="", page_order=1, last_mod=1000, **overrides):
     return item
 
 
-def make_todo_item(id_, date, content, level=0, is_finish=0, last_mod=1000, url="", created_at=None):
+def make_todo_item(
+    id_, date, content, level=0, is_finish=0, last_mod=1000,
+    url="", created_at=None, remark="", remark_url=""
+):
     if created_at is None:
         created_at = f"2026-09-{id_:02d}" if isinstance(id_, int) else "2026-09-01T09:00:00Z"
     return {
         "id": id_, "date": date, "type": 2, "pageOrder": 0,
         "content": content, "url": url, "isDelete": 0, "isFinish": is_finish,
         "lastModifiedTime": last_mod, "level": level, "createdAt": created_at,
+        "remark": remark, "remarkUrl": remark_url,
     }
 
 
@@ -89,7 +117,8 @@ def test_syncs_a_page_and_todos_into_the_daily_note(config, vault):
     assert "%% viwoods:note daily-app %%" in text
     assert "ocr text" in text
     assert "- [ ] Buy milk" in text
-    assert "  - [x] Sub item" in text
+    assert "- [x] Sub item" in text
+    assert "  - [x] Sub item" not in text
 
 
 def test_deleted_items_are_filtered_out(config, vault):
@@ -257,18 +286,288 @@ def test_failed_handwritten_todo_leaves_date_unrecorded_for_retry(config, vault)
     assert "- [ ] Pick up parcel\n- [ ] Send invoice" in text
 
 
-def test_top_level_todos_all_at_level_100_are_not_indented_as_subitems(config, vault):
+def test_todos_with_different_priority_levels_render_flat(config, vault):
     date_str = "2026-09-18"
     write_note(vault, date_str)
 
     todos = [
-        make_todo_item("a1", date_str, "First item", level=100),
-        make_todo_item("a2", date_str, "Second item", level=100),
-        make_todo_item("a3", date_str, "Nested item", level=200),
+        make_todo_item("a1", date_str, "Important item", level=0, created_at="2026-09-18T08:00:00Z"),
+        make_todo_item("a2", date_str, "Urgent item", level=1, created_at="2026-09-18T08:01:00Z"),
+        make_todo_item("a3", date_str, "Normal item", level=2, created_at="2026-09-18T08:02:00Z"),
+        make_todo_item("a4", date_str, "Default item", level=100, created_at="2026-09-18T08:03:00Z"),
     ]
     engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=FakeOCR(), vault=vault)
 
     assert engine.sync_daily_app(days_back=30) == 1
     text = note_path(vault, date_str).read_text(encoding="utf-8")
-    assert "- [ ] First item\n- [ ] Second item\n  - [ ] Nested item" in text
+    assert (
+        "- [ ] Important item\n- [ ] Urgent item\n- [ ] Normal item\n- [ ] Default item"
+        in text
+    )
+
+
+def test_todo_typed_and_handwritten_remarks_are_rendered_indented(config, vault):
+    date_str = "2026-09-19"
+    write_note(vault, date_str)
+
+    class RemarkOCR(FakeOCR):
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            return "Bring insurance card\nArrive 10 min early"
+
+    todos = [
+        make_todo_item(1, date_str, "Buy milk", remark="Whole milk\nOrganic if available"),
+        make_todo_item(2, date_str, "Dentist", remark_url="https://example.com/remark.png"),
+    ]
+    ocr = RemarkOCR()
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=ocr, vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert ocr.calls == 1
+    text = note_path(vault, date_str).read_text(encoding="utf-8")
+    assert "- [ ] Buy milk\n  Whole milk\n  Organic if available" in text
+    assert "- [ ] Dentist\n  Bring insurance card\n  Arrive 10 min early" in text
+
+
+def test_failed_todo_remark_ocr_leaves_date_unrecorded_for_retry(config, vault):
+    date_str = "2026-09-20"
+    write_note(vault, date_str)
+
+    class FlakyRemarkOCR(FakeOCR):
+        fail = True
+
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            if self.fail:
+                raise OCRError("temporarily down")
+            return "Ask about receipt"
+
+    todos = [make_todo_item(1, date_str, "Pay bill", remark_url="https://example.com/r.png")]
+    ocr = FlakyRemarkOCR()
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=ocr, vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 0
+    assert f"daily:{date_str}" not in engine.state["notes"]
+    assert f"Daily app: {date_str}" in engine.incomplete
+
+    ocr.fail = False
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert f"daily:{date_str}" in engine.state["notes"]
+    assert "- [ ] Pay bill\n  Ask about receipt" in note_path(vault, date_str).read_text(encoding="utf-8")
+
+
+def test_deleting_one_todo_resyncs_and_removes_it(config, vault):
+    date_str = "2026-09-21"
+    write_note(vault, date_str)
+    client = FakeClient(todos=[
+        make_todo_item(1, date_str, "Keep me", last_mod=1000),
+        make_todo_item(2, date_str, "Delete me", last_mod=1000),
+    ])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    assert engine.sync_daily_app(days_back=30) == 1
+
+    # Same lastModifiedTime, one item removed.
+    client._todos = [make_todo_item(1, date_str, "Keep me", last_mod=1000)]
+    assert engine.sync_daily_app(days_back=30) == 1
+    text = note_path(vault, date_str).read_text(encoding="utf-8")
+    assert "Keep me" in text
+    assert "Delete me" not in text
+
+
+def test_checking_off_todo_without_bumping_last_modified_resyncs(config, vault):
+    date_str = "2026-09-22"
+    write_note(vault, date_str)
+    client = FakeClient(todos=[make_todo_item(1, date_str, "Call Mom", is_finish=0, last_mod=1000)])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert "- [ ] Call Mom" in note_path(vault, date_str).read_text(encoding="utf-8")
+
+    client._todos = [make_todo_item(1, date_str, "Call Mom", is_finish=1, last_mod=1000)]
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert "- [x] Call Mom" in note_path(vault, date_str).read_text(encoding="utf-8")
+
+
+def test_deleting_all_items_on_date_removes_only_that_days_daily_app_block(config, vault):
+    today = datetime.now().strftime("%Y-%m-%d")
+    month = datetime.now().strftime("%B")
+    old_date = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+    old_month = (datetime.now() - timedelta(days=90)).strftime("%B")
+
+    today_note = write_note(vault, today, month=month)
+    old_note = write_note(vault, old_date, month=old_month)
+    # Add a sibling notebook block on today's note to verify it is preserved.
+    vault.sync_daily_journal(today, [{"pageNo": 1, "transcript": "Journal prose"}], note_uuid="nb-1")
+
+    client = FakeClient(
+        notes=[make_note_item("p-today", today, url="https://example.com/today.png")],
+        todos=[make_todo_item(1, today, "Gone soon")],
+    )
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert list(vault.attachments_dir.glob("*p-today*"))
+
+    # Seed an older synced Daily entry outside the 30-day window.
+    vault.sync_daily_journal(old_date, [{"pageNo": 1, "transcript": "Old daily"}], note_uuid="daily-app")
+    engine.state["notes"][f"daily:{old_date}"] = {
+        "name": f"Daily app: {old_date}", "app_type": "daily", "last_modified": 1000,
+    }
+    engine._dirty_notes.add(f"daily:{old_date}")
+    engine._save_state()
+
+    # Now today's Daily entries are completely gone.
+    client._notes = []
+    client._todos = []
+    assert engine.sync_daily_app(days_back=30) == 0
+
+    today_text = today_note.read_text(encoding="utf-8")
+    assert "daily-app" not in today_text
+    assert "Gone soon" not in today_text
+    assert "Journal prose" in today_text
+    assert f"daily:{today}" not in engine.state["notes"]
+    assert list(vault.attachments_dir.glob("*p-today*")) == []
+    assert [r["uuid"] for r in engine.removed] == [f"daily:{today}"]
+
+    # Old entry outside the window is untouched.
+    assert "Old daily" in old_note.read_text(encoding="utf-8")
+    assert f"daily:{old_date}" in engine.state["notes"]
+
+
+def test_deleting_all_items_respects_remove_deleted_notebooks_false(config, vault):
+    config.remove_deleted_notebooks = False
+    today = datetime.now().strftime("%Y-%m-%d")
+    month = datetime.now().strftime("%B")
+    path = write_note(vault, today, month=month)
+
+    client = FakeClient(todos=[make_todo_item(1, today, "Keep around")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    assert engine.sync_daily_app(days_back=30) == 1
+
+    client._todos = []
+    engine.sync_daily_app(days_back=30)
+
+    assert "Keep around" in path.read_text(encoding="utf-8")
+    assert f"daily:{today}" in engine.state["notes"]
+    assert engine.removed == []
+
+
+def test_deleting_all_items_skipped_when_api_call_fails(config, vault):
+    today = datetime.now().strftime("%Y-%m-%d")
+    month = datetime.now().strftime("%B")
+    path = write_note(vault, today, month=month)
+
+    client = FakeClient(todos=[make_todo_item(1, today, "Keep on outage")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    assert engine.sync_daily_app(days_back=30) == 1
+
+    client._todos = []
+    client._todo_error = RuntimeError("timeout")
+    engine.sync_daily_app(days_back=30)
+
+    assert "Keep on outage" in path.read_text(encoding="utf-8")
+    assert f"daily:{today}" in engine.state["notes"]
+    assert any("fetch failed" in msg for msg in engine.incomplete)
+
+
+def test_auth_error_in_daily_fetch_is_reraised(config, vault):
+    client = FakeClient(note_error=AuthError("token expired"))
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    with pytest.raises(AuthError):
+        engine.sync_daily_app(days_back=30)
+
+
+def test_missing_daily_note_skips_before_downloading_or_ocr(config, vault):
+    config.create_missing_daily_notes = False
+    date_str = "2026-09-23"
+    client = FakeClient(notes=[make_note_item("skip-id", date_str, url="https://example.com/p.png")])
+    ocr = FakeOCR()
+    engine = SyncEngine(config, client=client, ocr=ocr, vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 0
+    assert client.downloads == 0
+    assert ocr.calls == 0
+    assert not vault.attachments_dir.exists()
+    assert vault.skipped_dates == {date_str}
+
+
+def test_daily_query_end_date_includes_tomorrow(config, vault):
+    client = FakeClient()
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    expected_end = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    engine.sync_daily_app(days_back=7)
+
+    assert len(client.calls) == 2
+    assert all(end == expected_end for _, end, _ in client.calls)
+
+
+def test_zero_based_page_order_produces_distinct_pages_and_attachments(config, vault):
+    date_str = "2026-09-24"
+    write_note(vault, date_str)
+    client = FakeClient(notes=[
+        make_note_item("pg-a", date_str, url="https://example.com/0.png", page_order=0),
+        make_note_item("pg-b", date_str, url="https://example.com/1.png", page_order=1),
+    ])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 1
+    files = sorted(p.name for p in vault.attachments_dir.iterdir())
+    assert len(files) == 2
+    assert any("_p1.png" in f for f in files)
+    assert any("_p2.png" in f for f in files)
+
+
+def test_date_formats_normalize_cleanly(config, vault):
+    write_note(vault, "2026-10-01", month="October")
+    write_note(vault, "2026-10-02", month="October")
+    write_note(vault, "2026-10-03", month="October")
+    todos = [
+        make_todo_item(1, "2026-10-1", "Unpadded"),
+        make_todo_item(2, "2026/10/2", "Slashes"),
+        make_todo_item(3, "2026-10-03 00:00:00", "Timestamp"),
+    ]
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=FakeOCR(), vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 3
+    assert "Unpadded" in note_path(vault, "2026-10-01", "October").read_text(encoding="utf-8")
+    assert "Slashes" in note_path(vault, "2026-10-02", "October").read_text(encoding="utf-8")
+    assert "Timestamp" in note_path(vault, "2026-10-03", "October").read_text(encoding="utf-8")
+
+
+def test_dry_run_plans_updates_deletions_and_skipped_dates_without_writing(config, vault):
+    today = datetime.now().strftime("%Y-%m-%d")
+    month = datetime.now().strftime("%B")
+    missing_date = "2026-09-25"
+    deleted_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    write_note(vault, today, month=month)
+    client = FakeClient(
+        notes=[make_note_item("dry-1", today, url="https://example.com/p.png")],
+        todos=[make_todo_item(1, missing_date, "No note")],
+    )
+    ocr = FakeOCR()
+    engine = SyncEngine(config, client=client, ocr=ocr, vault=vault)
+    engine.state["notes"][f"daily:{deleted_date}"] = {
+        "name": f"Daily app: {deleted_date}", "app_type": "daily", "last_modified": 1000,
+    }
+    engine._dirty_notes.add(f"daily:{deleted_date}")
+    engine._save_state()
+
+    messages = []
+    synced = engine.sync_daily_app(days_back=30, dry_run=True, progress_cb=lambda m, p: messages.append((m, p)))
+
+    assert synced == 0
+    assert client.downloads == 0
+    assert ocr.calls == 0
+    assert vault.skipped_dates == {missing_date}
+    assert sorted((p["uuid"], p["reason"]) for p in engine.planned) == sorted([
+        (f"daily:{today}", "new"),
+        (f"daily:{deleted_date}", "deleted"),
+    ])
+    final_msgs = [msg for msg, pct in messages if pct == 1.0]
+    assert len(final_msgs) == 1
+    assert "1 entry/entries would be updated" in final_msgs[0]
+    assert "1 deleted on the device, would be removed from the vault" in final_msgs[0]
+    assert "no daily note" in final_msgs[0].lower()
+    assert f"daily:{deleted_date}" in engine.state["notes"]
 

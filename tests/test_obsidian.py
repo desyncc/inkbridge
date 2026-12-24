@@ -167,3 +167,77 @@ def test_describe_daily_notes_reports_obsidians_settings(obsidian_vault):
         "source": "obsidian", "folder": "Journal",
         "format": "YYYY/MM/YYYY-MM-DD dddd", "template": "Templates/Daily",
     }
+
+
+def test_periodic_notes_takes_precedence_when_enabled(tmp_path):
+    write_settings(tmp_path, {"folder": "CoreJournal", "format": "YYYY-MM-DD"})
+    (tmp_path / ".obsidian" / "community-plugins.json").write_text(json.dumps(["periodic-notes"]))
+    p_dir = tmp_path / ".obsidian" / "plugins" / "periodic-notes"
+    p_dir.mkdir(parents=True)
+    (p_dir / "data.json").write_text(json.dumps({
+        "daily": {
+            "enabled": True,
+            "folder": "/Periodic/Daily/",
+            "format": "/YYYY/YYYY-MM-DD",
+            "template": "Templates/P",
+        }
+    }))
+
+    assert read_daily_note_settings(tmp_path) == DailyNoteSettings(
+        "Periodic/Daily", "YYYY/YYYY-MM-DD", "Templates/P"
+    )
+
+
+def test_disabled_periodic_notes_falls_back_to_core(tmp_path):
+    write_settings(tmp_path, {"folder": "CoreJournal", "format": "YYYY-MM-DD"})
+    (tmp_path / ".obsidian" / "community-plugins.json").write_text(json.dumps(["calendar"]))
+    p_dir = tmp_path / ".obsidian" / "plugins" / "periodic-notes"
+    p_dir.mkdir(parents=True)
+    (p_dir / "data.json").write_text(json.dumps({
+        "daily": {"enabled": True, "folder": "Periodic", "format": "YYYY-MM-DD"}
+    }))
+
+    assert read_daily_note_settings(tmp_path) == DailyNoteSettings("CoreJournal", "YYYY-MM-DD", "")
+
+
+def test_disabled_core_daily_notes_ignores_stale_daily_notes_json(tmp_path):
+    write_settings(tmp_path, {"folder": "StaleJournal", "format": "YYYY-MM-DD"})
+    (tmp_path / ".obsidian" / "core-plugins.json").write_text(json.dumps({"daily-notes": False}))
+
+    assert read_daily_note_settings(tmp_path) is None
+
+
+def test_enabled_core_daily_notes_without_settings_file_uses_defaults(tmp_path):
+    obs = tmp_path / ".obsidian"
+    obs.mkdir(parents=True)
+    (obs / "core-plugins.json").write_text(json.dumps({"daily-notes": True}))
+
+    assert read_daily_note_settings(tmp_path) == DailyNoteSettings("", "YYYY-MM-DD", "")
+
+
+def test_leading_slash_in_format_stays_inside_daily_dir(obsidian_vault):
+    obsidian_vault.daily_settings.format = "/YYYY/YYYY-MM-DD"
+    path = obsidian_vault.daily_note_path("2026-09-02")
+    assert path == obsidian_vault.daily_dir / "2026" / "2026-09-02.md"
+
+
+def test_find_daily_note_finds_custom_format_in_subfolder(obsidian_vault):
+    note = obsidian_vault.daily_dir / "Archive" / "2026-09-02 Wednesday.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("archived", encoding="utf-8")
+
+    assert obsidian_vault.find_daily_note("2026-09-02") == note
+
+
+def test_remove_daily_block_only_touches_target_date_and_daily_app_uuid(obsidian_vault):
+    d1 = obsidian_vault.sync_daily_journal("2026-09-02", [{"pageNo": 1, "transcript": "Day1 daily"}], note_uuid="daily-app")
+    obsidian_vault.sync_daily_journal("2026-09-02", [{"pageNo": 1, "transcript": "Day1 notebook"}], note_uuid="nb-1")
+    d2 = obsidian_vault.sync_daily_journal("2026-09-03", [{"pageNo": 1, "transcript": "Day2 daily"}], note_uuid="daily-app")
+
+    changed = obsidian_vault.remove_daily_block("2026-09-02", uuid="daily-app")
+
+    assert changed == d1
+    t1 = d1.read_text(encoding="utf-8")
+    assert "Day1 daily" not in t1
+    assert "Day1 notebook" in t1
+    assert "Day2 daily" in d2.read_text(encoding="utf-8")

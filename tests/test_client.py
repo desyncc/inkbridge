@@ -200,3 +200,22 @@ def test_interrupted_download_keeps_the_previous_file(tmp_path):
 
     assert target.read_bytes() == b"old page"
     assert list(tmp_path.iterdir()) == [target]  # no .part left behind
+
+
+# --- null / wrapped API payloads -----------------------------------------
+
+def test_list_methods_handle_null_data_safely():
+    client = make_client(lambda r: httpx.Response(200, json={"code": 200, "data": None}))
+
+    assert client.get_devices() == []
+    assert client.get_root_folders() == []
+    assert client.get_daily_list("2026-12-01", "2026-12-02") == []
+    assert client.get_daily_dates("2026-12") == []
+
+
+def test_get_daily_list_accepts_wrapped_list_payload():
+    client = make_client(
+        lambda r: httpx.Response(200, json={"code": 200, "data": {"list": [{"id": "t1"}]}})
+    )
+
+    assert client.get_daily_list("2026-12-01", "2026-12-02", app_type=2) == [{"id": "t1"}]

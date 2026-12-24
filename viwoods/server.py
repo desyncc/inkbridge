@@ -177,6 +177,8 @@ class ConfigUpdateRequest(BaseModel):
     ollama_url: Optional[str] = None
     ollama_model: Optional[str] = None
     ollama_think: Optional[bool] = None
+    ollama_keep_alive: Optional[str] = None
+    gpu_busy_limit: Optional[int] = None
     token: Optional[str] = None
     auto_sync_interval: Optional[int] = None
     download_recordings: Optional[bool] = None
@@ -335,16 +337,25 @@ def _page_cache_path(uuid: str, page_no: Any) -> Path:
 
 
 @app.get("/api/preview/{uuid}")
-def get_note_preview(uuid: str, app_type: int = 1):
+def get_note_preview(uuid: str, app_type: str = "1"):
     """
     Returns the note's pages with any transcript already available. This never
     runs OCR: a vision model can take minutes per page and would hold the
     request (and the browser) open the whole time. Use POST
     /api/transcribe/{uuid}/{page_no} to transcribe on demand.
     """
+    if uuid.startswith("daily:") or app_type == "daily":
+        raise HTTPException(
+            status_code=400,
+            detail="Daily app entries are injected directly into your Obsidian daily notes."
+        )
+    try:
+        app_type_int = int(app_type)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="app_type must be an integer.")
     engine = get_engine()
     try:
-        detail = engine.client.get_paper_detail(uuid, app_type=app_type)
+        detail = engine.client.get_paper_detail(uuid, app_type=app_type_int)
         # Same ordering the sync applies, so Prev/Next follows the note's
         # real page order even if the API returns pages unordered.
         image_pages = sorted(detail.get("imagePages", []), key=_page_sort_key)
@@ -372,7 +383,7 @@ def get_note_preview(uuid: str, app_type: int = 1):
         return {
             "code": 200,
             "uuid": uuid,
-            "appType": app_type,
+            "appType": app_type_int,
             "name": detail.get("name"),
             "pages": pages,
             "recordings": detail.get("recordings", []),
@@ -469,10 +480,14 @@ def run_sync_task(scope: str, force: bool, resource_id: str = "", app_type: int 
     An `unattended` run (the scheduler's) sends an alert when it needs the user.
     """
     engine = None
+    final_message: Optional[str] = None
 
     def on_progress(msg: str, pct: float):
+        nonlocal final_message
         sync_status["message"] = msg
         sync_status["progress"] = pct
+        if pct >= 1.0:
+            final_message = msg
 
     try:
         engine = get_engine()
@@ -483,10 +498,31 @@ def run_sync_task(scope: str, force: bool, resource_id: str = "", app_type: int 
             pass
         if scope == "journals":
             count = engine.sync_recent_journals(force=force, progress_cb=on_progress)
-            result = {"scope": "journals", "synced": count}
+            skipped = sorted(engine.vault.skipped_dates)
+            incomplete = list(engine.incomplete)
+            result = {
+                "scope": "journals",
+                "synced": count,
+                "incomplete": incomplete,
+                "skipped_dates": skipped,
+            }
+            if not final_message:
+                summary = f"Journal sync completed! {count} note(s) updated."
+                if incomplete:
+                    summary += f" {len(incomplete)} incomplete, will retry next sync."
+                if skipped:
+                    summary += (f" {len(skipped)} date(s) had no daily note "
+                                f"to fill in (create_missing_daily_notes is off).")
+                final_message = summary
         elif scope == "daily":
             count = engine.sync_daily_app(force=force, progress_cb=on_progress)
-            result = {"scope": "daily", "synced": count}
+            result = {
+                "scope": "daily",
+                "synced": count,
+                "removed": list(engine.removed),
+                "incomplete": list(engine.incomplete),
+                "skipped_dates": sorted(engine.vault.skipped_dates),
+            }
         elif resource_id:
             count = engine.sync_resource(
                 app_type=app_type, resource_id=resource_id,
@@ -503,7 +539,7 @@ def run_sync_task(scope: str, force: bool, resource_id: str = "", app_type: int 
                                      confirm_deletions=confirm_deletions)
 
         sync_status["last_result"] = result
-        sync_status["message"] = "Completed"
+        sync_status["message"] = final_message or "Completed"
         sync_status["progress"] = 1.0
         if scope in ("all", "paper") and not resource_id:
             health.report_success(engine.config, result, alert=unattended)

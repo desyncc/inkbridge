@@ -260,21 +260,37 @@ def cmd_journals(days=14, force=False, engine=None):
     print()
 
 
-def cmd_daily(days=None, force=False, engine=None):
+def cmd_daily(days=None, force=False, engine=None, dry_run=False):
     cfg = load_config()
     if engine:
         cfg.ocr_engine = engine
     eng = SyncEngine(cfg)
     print("\n[InkBridge] Syncing Viwoods Daily app entries...")
     print(f"Using OCR engine: {cfg.ocr_engine}")
+    if dry_run:
+        print("Note: Dry run - nothing will be downloaded, transcribed or written")
 
     def on_progress(msg, pct):
         print(f"[{int(pct * 100):3d}%] {msg}")
 
-    count = eng.sync_daily_app(days_back=days, force=force, progress_cb=on_progress)
+    count = eng.sync_daily_app(days_back=days, force=force, progress_cb=on_progress, dry_run=dry_run)
+    if dry_run:
+        print(f"\nDry run: {len(eng.planned)} Daily app entry/entries would be updated or removed.")
+        for note in eng.planned:
+            print(f"  - [{note['reason']}] {note['name']}")
+        _print_skipped_dates(sorted(eng.vault.skipped_dates))
+        print()
+        return
+
     print(f"\nCompleted! {count} Daily app entry/entries updated in vault.")
+    if eng.removed:
+        print(f"{len(eng.removed)} Daily app date(s) deleted on the device were removed from the vault:")
+        for note in eng.removed:
+            print(f"  - {note['name']}")
     _print_incomplete(eng.incomplete)
     _print_skipped_dates(sorted(eng.vault.skipped_dates))
+    if count == 0 and not eng.removed and not eng.incomplete and not eng.vault.skipped_dates:
+        print("Everything in the Daily window is already up to date (or no Daily entries were found).")
     print()
 
 
@@ -464,6 +480,7 @@ def main():
     p_daily = subparsers.add_parser("daily", help="Sync Viwoods Daily app pages and to-dos only")
     p_daily.add_argument("--days", type=int, default=None, help="Days back to scan (default: config daily_app_days_back)")
     p_daily.add_argument("--force", action="store_true", help="Force re-sync")
+    p_daily.add_argument("--dry-run", action="store_true", help="Report what would change without writing anything")
     p_daily.add_argument("--engine", choices=["windows", "ollama", "gemini", "lmstudio"], help="OCR engine to use")
 
     # set-engine
@@ -515,7 +532,8 @@ def _dispatch(args):
     elif args.command == "journals":
         cmd_journals(days=args.days, force=args.force, engine=getattr(args, "engine", None))
     elif args.command == "daily":
-        cmd_daily(days=args.days, force=args.force, engine=getattr(args, "engine", None))
+        cmd_daily(days=args.days, force=args.force, engine=getattr(args, "engine", None),
+                  dry_run=args.dry_run)
     elif args.command == "set-engine":
         cmd_set_engine(args.engine, model=getattr(args, "model", None), url=getattr(args, "url", None), think=getattr(args, "think", None))
     elif args.command == "login":

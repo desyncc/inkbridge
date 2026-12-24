@@ -283,7 +283,8 @@ class ViwoodsClient:
     def get_devices(self) -> List[Dict[str, Any]]:
         """Lists user registered Viwoods devices."""
         res = self.post("api/v1/userDevice", {"pageSize": "100"})
-        devices = res.get("data", {}).get("list", [])
+        data = res.get("data")
+        devices = (data.get("list") or []) if isinstance(data, dict) else []
         if devices and not self.config.machine_number:
             self.config.machine_number = devices[0].get("machineNumber", "")
             self.config.device_name = devices[0].get("modelName", "AiPaper")
@@ -292,7 +293,8 @@ class ViwoodsClient:
     def get_root_folders(self) -> List[Dict[str, Any]]:
         """Returns root folders / apps (Paper, Meeting, Learning, Knowledge Base, Memo)."""
         res = self.post("api/v1/resourceSync/getRootFolder", {})
-        return res.get("data", [])
+        data = res.get("data")
+        return data if isinstance(data, list) else []
 
     MAX_FOLDER_PAGES = 200  # safety valve against a server that never stops paging
 
@@ -459,12 +461,18 @@ class ViwoodsClient:
             "isFinish": -1
         }
         res = self.post("api/v1/resourceDailySync/getList", data)
-        return res.get("data", [])
+        payload = res.get("data")
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict) and isinstance(payload.get("list"), list):
+            return payload["list"]
+        return []
 
     def get_daily_dates(self, month: str) -> List[str]:
         """Returns list of active daily dates for a month (YYYY-MM)."""
         res = self.post("api/v1/resourceDailySync/getDateList", {"month": month})
-        return res.get("data", [])
+        payload = res.get("data")
+        return payload if isinstance(payload, list) else []
 
     def download_file(self, url: str, target_path: str) -> bool:
         """

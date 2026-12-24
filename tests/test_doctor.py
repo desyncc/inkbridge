@@ -359,3 +359,22 @@ def test_a_hosted_model_is_found_by_its_id_not_its_display_name(vault, servers):
     checks = doctor.run_checks()
 
     assert check(checks, "LM Studio").status == doctor.OK, doctor.render(checks)
+
+
+def test_missing_daily_folder_warns_when_create_missing_is_off(vault, servers):
+    good_config(vault, daily_folder="MissingDaily", create_missing_daily_notes=False, obsidian_daily_notes=False)
+
+    c = check(doctor.run_checks(), "Daily notes")
+
+    assert c.status == doctor.WARN
+    assert "MissingDaily" in c.detail
+    assert "skipped" in c.detail
+
+
+def test_existing_daily_folder_or_create_missing_on_is_info(vault, servers):
+    (vault / "MyDaily").mkdir()
+    good_config(vault, daily_folder="MyDaily", create_missing_daily_notes=False, obsidian_daily_notes=False)
+    assert check(doctor.run_checks(), "Daily notes").status == doctor.INFO
+
+    good_config(vault, daily_folder="NotYet", create_missing_daily_notes=True, obsidian_daily_notes=False)
+    assert check(doctor.run_checks(), "Daily notes").status == doctor.INFO

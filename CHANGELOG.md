@@ -6,6 +6,8 @@ All notable changes to InkBridge are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-24
+
 ### Added
 
 - **Hosted OpenAI-compatible services (OpenRouter) as an OCR engine.** The `lmstudio` engine now
@@ -128,5 +130,6 @@ InkBridge was developed in the open from 2026-09-05 without tagged releases. By 
 
 The full history is in the [commit log](https://github.com/desyncc/inkbridge/commits/main).
 
-[Unreleased]: https://github.com/desyncc/inkbridge/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/desyncc/inkbridge/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/desyncc/inkbridge/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/desyncc/inkbridge/releases/tag/v1.1.0

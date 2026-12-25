@@ -41,7 +41,7 @@ If you use [pipx](https://pipx.pypa.io) this is the easiest way:
 pipx install git+https://github.com/desyncc/inkbridge.git
 ```
 
-That gives you an `inkbridge` command anywhere (just swap `python companion.py` for `inkbridge` below). Update with `pipx upgrade inkbridge`, or pin a version like `pipx install git+https://github.com/desyncc/inkbridge.git@v1.2.0`.
+That gives you an `inkbridge` command anywhere (just swap `python companion.py` for `inkbridge` below). Update with `pipx upgrade inkbridge`, or pin a version like `pipx install git+https://github.com/desyncc/inkbridge.git@v1.2.1`.
 
 Otherwise, from a normal checkout:
 
@@ -107,10 +107,10 @@ Your config, Viwoods token, sync state, and OCR cache live outside the repo (in 
   pipx upgrade inkbridge
   ```
 
-  If you originally pinned a tag like `@v1.1.0`, `pipx upgrade` stays on that tag. Run this instead to jump to the new release (or leave off `@v1.2.0` to track `main`):
+  If you originally pinned a tag like `@v1.1.0`, `pipx upgrade` stays on that tag. Run this instead to jump to the new release (or leave off `@v1.2.1` to track `main`):
 
   ```bash
-  pipx install --force git+https://github.com/desyncc/inkbridge.git@v1.2.0
+  pipx install --force git+https://github.com/desyncc/inkbridge.git@v1.2.1
   ```
 
 - **Git checkout:**

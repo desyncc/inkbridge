@@ -26,24 +26,49 @@ def isolated_state(tmp_path, monkeypatch):
 
 
 class FakeClient:
-    def __init__(self, notes=None, todos=None, note_error=None, todo_error=None):
+    def __init__(
+        self,
+        notes=None,
+        todos=None,
+        note_error=None,
+        todo_error=None,
+        older_todos=None,
+        older_todo_error=None,
+    ):
         self._notes = notes or []
         self._todos = todos or []
         self._note_error = note_error
         self._todo_error = todo_error
+        self._older_todos = older_todos
+        self._older_todo_error = older_todo_error
         self.calls = []
         self.downloads = 0
+        self.downloaded_urls = []
+
+    def get_devices(self):
+        return []
+
+    def get_root_folders(self):
+        return []
 
     def get_daily_list(self, start_date, end_date, app_type=1):
         self.calls.append((start_date, end_date, app_type))
         if app_type == 1 and self._note_error:
             raise self._note_error
-        if app_type == 2 and self._todo_error:
-            raise self._todo_error
+        if app_type == 2:
+            if self._older_todos is not None or self._older_todo_error is not None:
+                todo_calls = sum(1 for _, _, t in self.calls if t == 2)
+                if todo_calls >= 2:
+                    if self._older_todo_error:
+                        raise self._older_todo_error
+                    return list(self._older_todos or [])
+            if self._todo_error:
+                raise self._todo_error
         return self._notes if app_type == 1 else self._todos
 
     def download_file(self, url, target_path):
         self.downloads += 1
+        self.downloaded_urls.append(url)
         with open(target_path, "wb") as f:
             f.write(b"fake-png")
         return True
@@ -570,4 +595,336 @@ def test_dry_run_plans_updates_deletions_and_skipped_dates_without_writing(confi
     assert "1 deleted on the device, would be removed from the vault" in final_msgs[0]
     assert "no daily note" in final_msgs[0].lower()
     assert f"daily:{deleted_date}" in engine.state["notes"]
+
+
+# --- Consolidated open To-dos.md note (daily_todo_list) --------------------
+
+def todo_list_path(vault):
+    return vault.mirror_dir / "To-dos.md"
+
+
+def test_daily_todo_list_off_by_default_writes_nothing(config, vault):
+    assert config.daily_todo_list is False
+    date_str = "2026-12-10"
+    write_note(vault, date_str, month="December")
+    client = FakeClient(todos=[make_todo_item(1, date_str, "Open task")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    engine.sync_daily_app(days_back=30)
+
+    assert not todo_list_path(vault).exists()
+    assert len(client.calls) == 2
+
+
+def test_daily_todo_list_groups_oldest_first_with_remarks_and_keeps_daily_notes(config, vault):
+    config.daily_todo_list = True
+    write_note(vault, "2026-12-10", month="December")
+    write_note(vault, "2026-12-12", month="December")
+
+    class RemarkOCR(FakeOCR):
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            return "Bring insurance card\nArrive early"
+
+    todos = [
+        make_todo_item(2, "2026-12-12", "Newer open task", remark="Note line 1\nNote line 2"),
+        make_todo_item(3, "2026-12-12", "Already done", is_finish=1),
+        make_todo_item(4, "2026-12-10", "Deleted item"),
+        make_todo_item(1, "2026-12-10", "Older open task", remark_url="https://example.com/r1.png"),
+    ]
+    todos[2]["isDelete"] = 1
+
+    engine = SyncEngine(config, client=FakeClient(todos=todos), ocr=RemarkOCR(), vault=vault)
+    engine.sync_daily_app(days_back=30)
+
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert 'inkbridge_note: "daily-todo-list"' in content
+    assert "resource_id:" not in content
+    assert "overwritten on each sync" in content.lower()
+    assert "tablet" in content.lower()
+    assert "Already done" not in content
+    assert "Deleted item" not in content
+    assert "- [x]" not in content
+
+    older_pos = content.index("## 2026-12-10")
+    newer_pos = content.index("## 2026-12-12")
+    assert older_pos < newer_pos
+    assert "- [ ] Older open task\n  Bring insurance card\n  Arrive early" in content
+    assert "- [ ] Newer open task\n  Note line 1\n  Note line 2" in content
+
+    # Per-day daily notes stay exactly as before (including checked-off items).
+    daily_12 = note_path(vault, "2026-12-12", month="December").read_text(encoding="utf-8")
+    assert "- [ ] Newer open task" in daily_12
+    assert "- [x] Already done" in daily_12
+
+
+def test_daily_todo_list_keeps_unchanged_dates(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-11"
+    write_note(vault, date_str, month="December")
+    client = FakeClient(todos=[make_todo_item(1, date_str, "Still open", last_mod=1000)])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 1
+    assert "- [ ] Still open" in todo_list_path(vault).read_text(encoding="utf-8")
+
+    # Second sync skips the unchanged daily note, yet keeps the open item in To-dos.md.
+    assert engine.sync_daily_app(days_back=30) == 0
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "## 2026-12-11" in content
+    assert "- [ ] Still open" in content
+
+
+def test_daily_todo_list_includes_date_with_no_daily_note(config, vault):
+    config.daily_todo_list = True
+    config.create_missing_daily_notes = False
+    date_str = "2026-12-13"
+
+    client = FakeClient(todos=[make_todo_item(1, date_str, "Task without daily note")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    assert engine.sync_daily_app(days_back=30) == 0
+    assert not note_path(vault, date_str, month="December").exists()
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "## 2026-12-13" in content
+    assert "- [ ] Task without daily note" in content
+
+
+def test_daily_todo_list_removes_finished_or_deleted_and_shows_empty_message(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-14"
+    write_note(vault, date_str, month="December")
+    client = FakeClient(todos=[
+        make_todo_item(1, date_str, "Finish me"),
+        make_todo_item(2, date_str, "Delete me"),
+    ])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    engine.sync_daily_app(days_back=30)
+    assert "Finish me" in todo_list_path(vault).read_text(encoding="utf-8")
+    assert "Delete me" in todo_list_path(vault).read_text(encoding="utf-8")
+
+    # Finish one and delete the other.
+    deleted = make_todo_item(2, date_str, "Delete me")
+    deleted["isDelete"] = 1
+    client._todos = [
+        make_todo_item(1, date_str, "Finish me", is_finish=1),
+        deleted,
+    ]
+    engine.sync_daily_app(days_back=30)
+
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "Finish me" not in content
+    assert "Delete me" not in content
+    assert "No open to-dos" in content
+
+
+def test_daily_todo_list_keeps_existing_note_on_fetch_failure(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-15"
+    write_note(vault, date_str, month="December")
+    client = FakeClient(todos=[make_todo_item(1, date_str, "Keep me safe")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    engine.sync_daily_app(days_back=30)
+    original = todo_list_path(vault).read_text(encoding="utf-8")
+
+    # Failure on the main app_type=2 fetch.
+    client._todos = []
+    client._todo_error = RuntimeError("cloud outage")
+    engine.incomplete.clear()
+    engine.sync_daily_app(days_back=30)
+    assert todo_list_path(vault).read_text(encoding="utf-8") == original
+    assert any("fetch failed" in msg for msg in engine.incomplete)
+
+    # Failure on the older lookback app_type=2 fetch.
+    client._todo_error = None
+    client._older_todo_error = RuntimeError("lookback timeout")
+    engine.incomplete.clear()
+    engine.sync_daily_app(days_back=30)
+    assert todo_list_path(vault).read_text(encoding="utf-8") == original
+    assert any("fetch failed" in msg for msg in engine.incomplete)
+
+
+def test_daily_todo_list_keeps_unreadable_handwritten_todo_and_retries(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-16"
+    write_note(vault, date_str, month="December")
+
+    class FlakyDownloadClient(FakeClient):
+        fail_url = "https://example.com/fail-dl.png"
+
+        def download_file(self, url, target_path):
+            if url == self.fail_url:
+                raise RuntimeError("download failed")
+            return super().download_file(url, target_path)
+
+    class FlakyTodoOCR(FakeOCR):
+        fail = True
+
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            if self.fail:
+                raise OCRError("ocr down")
+            return "Transcribed task"
+
+    client = FlakyDownloadClient(todos=[
+        make_todo_item(1, date_str, "", url="https://example.com/fail-dl.png"),
+        make_todo_item(2, date_str, "", url="https://example.com/fail-ocr.png"),
+        make_todo_item(3, date_str, "Plain task", remark_url="https://example.com/remark.png"),
+    ])
+    ocr = FlakyTodoOCR()
+    engine = SyncEngine(config, client=client, ocr=ocr, vault=vault)
+
+    engine.sync_daily_app(days_back=30)
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "could not be read" in content.lower()
+    assert "- [ ] *(Handwritten to-do — could not be read on last sync)*" in content
+    assert "- [ ] Plain task\n  *(Handwritten remark — could not be read on last sync)*" in content
+    assert any("could not be read" in msg.lower() for msg in engine.incomplete)
+
+    # Next sync succeeds after errors clear (failures were not cached).
+    client.fail_url = None
+    ocr.fail = False
+    engine.incomplete.clear()
+    engine.sync_daily_app(days_back=30)
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "could not be read" not in content.lower()
+    assert content.count("- [ ] Transcribed task") == 2
+    assert "- [ ] Plain task\n  Transcribed task" in content
+
+
+def test_daily_todo_list_caches_unchanged_handwritten_items_and_dedups_per_run(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-17"
+    write_note(vault, date_str, month="December")
+
+    class TaskOCR(FakeOCR):
+        def transcribe(self, path, context_prompt="", force=False):
+            self.calls += 1
+            return "Handwritten task" if "to-do item" in context_prompt else "Handwritten remark"
+
+    client = FakeClient(todos=[
+        make_todo_item(
+            1, date_str, "",
+            url="https://example.com/hw.png",
+            remark_url="https://example.com/hwr.png",
+            last_mod=1000,
+        ),
+    ])
+    ocr = TaskOCR()
+    engine = SyncEngine(config, client=client, ocr=ocr, vault=vault)
+
+    # First sync: downloads & OCRs both once (shared between daily note and To-dos.md).
+    engine.sync_daily_app(days_back=30)
+    assert client.downloads == 2
+    assert ocr.calls == 2
+
+    # Second sync with unchanged item: zero downloads and zero OCR calls.
+    engine.sync_daily_app(days_back=30)
+    assert client.downloads == 2
+    assert ocr.calls == 2
+
+    # When force=True, each image is still only downloaded/OCR'd once in that run.
+    engine.sync_daily_app(days_back=30, force=True)
+    assert client.downloads == 4
+    assert ocr.calls == 4
+
+    # When lastModifiedTime bumps, item is re-downloaded and re-transcribed.
+    client._todos = [
+        make_todo_item(
+            1, date_str, "",
+            url="https://example.com/hw.png",
+            remark_url="https://example.com/hwr.png",
+            last_mod=2000,
+        ),
+    ]
+    engine.sync_daily_app(days_back=30)
+    assert client.downloads == 6
+    assert ocr.calls == 6
+
+
+def test_daily_todo_list_dry_run_writes_nothing(config, vault):
+    config.daily_todo_list = True
+    date_str = "2026-12-18"
+    client = FakeClient(todos=[
+        make_todo_item(1, date_str, "", url="https://example.com/hw.png"),
+    ])
+    ocr = FakeOCR()
+    engine = SyncEngine(config, client=client, ocr=ocr, vault=vault)
+
+    engine.sync_daily_app(days_back=30, dry_run=True)
+
+    assert not todo_list_path(vault).exists()
+    assert client.downloads == 0
+    assert ocr.calls == 0
+    assert "daily_todos" not in engine.state or engine.state["daily_todos"] == {}
+    assert any(p["uuid"] == "daily-todo-list" for p in engine.planned)
+
+    # Also leaves an existing managed To-dos.md untouched.
+    engine.sync_daily_app(days_back=30)
+    before = todo_list_path(vault).read_text(encoding="utf-8")
+    client._todos = [make_todo_item(2, date_str, "Different task")]
+    engine.sync_daily_app(days_back=30, dry_run=True)
+    assert todo_list_path(vault).read_text(encoding="utf-8") == before
+
+
+def test_daily_todo_list_never_overwrites_user_created_file(config, vault):
+    config.daily_todo_list = True
+    target = todo_list_path(vault)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    user_text = "# My personal to-do list\n\n- [ ] Keep this untouched\n"
+    target.write_text(user_text, encoding="utf-8")
+
+    client = FakeClient(todos=[make_todo_item(1, "2026-12-19", "Tablet task")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    engine.sync_daily_app(days_back=30)
+
+    assert target.read_text(encoding="utf-8") == user_text
+    assert any("To-dos.md" in msg for msg in engine.incomplete)
+
+
+def test_daily_todo_list_fetches_older_open_todos_and_tracks_oldest_open_date(config, vault):
+    config.daily_todo_list = True
+    recent_date = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    old_90 = (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+
+    client = FakeClient(
+        todos=[make_todo_item(1, recent_date, "Recent task")],
+        older_todos=[make_todo_item(2, old_90, "Older open task")],
+    )
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+    engine.sync_daily_app(days_back=30)
+
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert f"## {old_90}" in content
+    assert "- [ ] Older open task" in content
+    assert f"## {recent_date}" in content
+    assert "- [ ] Recent task" in content
+    assert content.index(f"## {old_90}") < content.index(f"## {recent_date}")
+    assert engine.state["oldest_open_todo_date"] == old_90
+    assert old_90 not in vault.skipped_dates
+
+    # Verify a recorded oldest_open_todo_date older than 365 days extends the next query.
+    ancient_date = (datetime.now() - timedelta(days=500)).strftime("%Y-%m-%d")
+    engine.state["oldest_open_todo_date"] = ancient_date
+    engine._oldest_open_todo_dirty = True
+    engine._save_state()
+    client.calls.clear()
+
+    engine.sync_daily_app(days_back=30)
+    todo_calls = [c for c in client.calls if c[2] == 2]
+    assert len(todo_calls) == 2
+    assert todo_calls[1][0] == ancient_date
+
+
+def test_sync_all_updates_daily_todo_list(config, vault):
+    config.daily_todo_list = True
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    client = FakeClient(todos=[make_todo_item(1, date_str, "From full sync")])
+    engine = SyncEngine(config, client=client, ocr=FakeOCR(), vault=vault)
+
+    engine.sync_all()
+
+    assert todo_list_path(vault).is_file()
+    content = todo_list_path(vault).read_text(encoding="utf-8")
+    assert "- [ ] From full sync" in content
 

@@ -130,7 +130,8 @@ const SETTINGS_FIELDS = {
   cfgMaxInferredTags: { field: "max_inferred_tags", type: "number" },
   cfgInferTasks: { field: "infer_tasks", type: "checkbox" },
   cfgMaxInferredTasks: { field: "max_inferred_tasks", type: "number" },
-  cfgDailyAppDaysBack: { field: "daily_app_days_back", type: "number" }
+  cfgDailyAppDaysBack: { field: "daily_app_days_back", type: "number" },
+  cfgDailyTodoList: { field: "daily_todo_list", type: "checkbox" }
 };
 
 // Secrets are write-only: the server never sends them back, so an empty

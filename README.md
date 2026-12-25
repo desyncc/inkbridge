@@ -138,6 +138,7 @@ Daily notes are the part that trips people up the most, so here's what it's actu
 - **Missing notes are skipped on purpose:** `create_missing_daily_notes` starts out `false` because nobody wants a first sync dumping 30 blank notes into a vault that uses Templater or some custom layout. Flip it to `true` if you want InkBridge to make them for you (it fills in Obsidian template variables like `{{date}}`, `{{title}}`, `{{time}}`, `{{date:FORMAT}}`, `{{yesterday}}`, and `{{tomorrow}}`, and leaves `<% %>` Templater stuff alone).
 - **Where it writes inside a note:** It looks for `daily_heading` (default `# Transcribed text from AiPaper:`) and writes between `%% viwoods:start %%` and `%% viwoods:end %%`. Each source gets its own `%% viwoods:note <uuid> %%` block so a couple notebooks can land in the same day without overwriting each other. In Obsidian `%% %%` comments disappear in Reading view and just sit dimmed in the editor. Old `<!-- -->` markers get upgraded in place next time that note syncs.
 - **Journal notebooks vs. the Daily app:** A Paper notebook named after a date (like `2026-09-02`) goes to that day. An undated one inside `Journals` stays on the day it was created. The Viwoods **Daily** app is a completely separate cloud API with no folder tree, so it syncs into a `daily-app` block in the same daily note. To-dos show up as flat checkboxes (Viwoods' `level` field is priority, not nesting, even if older versions treated it like indentation), with typed `remark` text and handwritten `remarkUrl` notes indented underneath. It queries through tomorrow to avoid timezone drift and cleans up deleted dates when `remove_deleted_notebooks` is on.
+- **Single open to-dos note (opt-in):** Turn on `daily_todo_list` to keep one `To-dos.md` file at the top of `vault_mirror_folder` (default `99 - Viwoods/To-dos.md`) listing every unfinished, undeleted Daily app to-do grouped oldest first by date, with remarks indented underneath. It is overwritten on each full sync and `daily` sync, so check items off on the tablet (your per-day daily notes stay unchanged). Because Viwoods only moves unfinished to-dos forward when you accept a prompt on the tablet, `To-dos.md` checks back 365 days and remembers older open items until they're finished or deleted. It never overwrites a `To-dos.md` InkBridge didn't create, and leaves the note alone if a to-do fetch fails.
 
 ## Troubleshooting
 
@@ -221,6 +222,7 @@ If you still have old files in the repo root (`.viwoods_config.json` and friends
 | `notify_url` | `""` | Secret ntfy topic URL or Discord/Slack webhook for unattended sync alerts. |
 | `max_pages_per_notebook` | `50` | Page cap per notebook so a 400-page PDF planner doesn't melt your GPU. `0` means no cap. |
 | `daily_app_days_back` | `30` | How many days back to query the Viwoods Daily app. |
+| `daily_todo_list` | `false` | Keeps one `To-dos.md` note at the top of `vault_mirror_folder` listing all unfinished, undeleted Daily app to-dos grouped oldest first by date. Overwritten on each full sync and `daily` sync. |
 
 ## Alerts
 

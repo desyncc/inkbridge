@@ -19,6 +19,16 @@ from .vault import ObsidianVault, _to_date_str
 STATE_FILE = data_path("sync_state.json")
 LOCAL_CACHE_DIR = data_path("cache")
 RUN_LOCK_FILE = data_path("sync_run.lock")
+DAILY_TODO_LOOKBACK_DAYS = 365
+UNREADABLE_TODO_TEXT = "*(Handwritten to-do — could not be read on last sync)*"
+UNREADABLE_REMARK_TEXT = "*(Handwritten remark — could not be read on last sync)*"
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    """Interprets API boolean/integer flags like isFinish and isDelete safely."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "none", "null")
+    return bool(value)
 
 
 def _page_sort_key(page: Dict[str, Any]):
@@ -76,7 +86,12 @@ def _daily_fingerprint(notes: List[Dict[str, Any]], todos: List[Dict[str, Any]])
     ).hexdigest()
 
 
-EMPTY_STATE = {"notes": {}, "last_full_sync": None}
+EMPTY_STATE = {
+    "notes": {},
+    "last_full_sync": None,
+    "daily_todos": {},
+    "oldest_open_todo_date": None,
+}
 
 
 def _one_sync_at_a_time(method):
@@ -117,7 +132,10 @@ def load_sync_state() -> dict:
     data = read_json(STATE_FILE, EMPTY_STATE)
     if not isinstance(data.get("notes"), dict):
         data["notes"] = {}
+    if not isinstance(data.get("daily_todos"), dict):
+        data["daily_todos"] = {}
     data.setdefault("last_full_sync", None)
+    data.setdefault("oldest_open_todo_date", None)
     return data
 
 
@@ -150,6 +168,10 @@ class SyncEngine:
         self.held_back: List[Dict[str, Any]] = []
         # Notes dropped from the state by this run, erased from the file on save.
         self._removed_notes: set = set()
+        # Cached handwritten Daily to-dos modified or pruned by this run.
+        self._dirty_todos: set = set()
+        self._removed_todos: set = set()
+        self._oldest_open_todo_dirty: bool = False
         # True while sync_daily_app is being invoked as a sub-step of sync_all.
         self._in_sync_all: bool = False
 
@@ -170,6 +192,14 @@ class SyncEngine:
             if uuid in self.state["notes"]
         }
         removed_notes = set(self._removed_notes)
+        dirty_todos = {
+            key: self.state["daily_todos"][key]
+            for key in self._dirty_todos
+            if key in self.state.get("daily_todos", {})
+        }
+        removed_todos = set(self._removed_todos)
+        oldest_dirty = self._oldest_open_todo_dirty
+        oldest_open_todo_date = self.state.get("oldest_open_todo_date")
         last_full_sync = self.state.get("last_full_sync")
 
         def mutate(disk_state: dict) -> None:
@@ -179,6 +209,14 @@ class SyncEngine:
             notes.update(dirty_notes)
             for uuid in removed_notes:
                 notes.pop(uuid, None)
+            daily_todos = disk_state.setdefault("daily_todos", {})
+            if not isinstance(daily_todos, dict):
+                daily_todos = disk_state["daily_todos"] = {}
+            daily_todos.update(dirty_todos)
+            for key in removed_todos:
+                daily_todos.pop(key, None)
+            if oldest_dirty:
+                disk_state["oldest_open_todo_date"] = oldest_open_todo_date
             # Never move last_full_sync backwards (ISO strings sort correctly).
             if last_full_sync and last_full_sync > (disk_state.get("last_full_sync") or ""):
                 disk_state["last_full_sync"] = last_full_sync
@@ -187,6 +225,9 @@ class SyncEngine:
             self.state = update_json(STATE_FILE, mutate, EMPTY_STATE)
             self._dirty_notes.clear()
             self._removed_notes.clear()
+            self._dirty_todos.clear()
+            self._removed_todos.clear()
+            self._oldest_open_todo_dirty = False
         except Exception as e:
             print(f"Warning: Failed to save sync state: {e}")
 
@@ -970,73 +1011,150 @@ class SyncEngine:
                         lines.append(f"  {cleaned}")
         return "\n".join(lines)
 
-    def _resolve_daily_todos(
+    def _ocr_identity(self) -> str:
+        """Identifies the active OCR engine and model for handwritten to-do caching."""
+        cfg = getattr(self.ocr, "config", None) or self.config
+        engine = (getattr(cfg, "ocr_engine", "") or "").lower()
+        active_model = getattr(self.ocr, "_active_model", None)
+        if callable(active_model):
+            model = active_model(engine)
+        else:
+            model = {
+                "ollama": getattr(cfg, "ollama_model", ""),
+                "lmstudio": getattr(cfg, "lmstudio_model", ""),
+                "gemini": getattr(cfg, "gemini_model", ""),
+            }.get(engine, "native") or "default"
+        return f"{engine}:{model}"
+
+    def _resolve_daily_todo_items(
         self,
         todos: List[Dict[str, Any]],
         date_str: str,
         force: bool = False,
-    ) -> Tuple[str, bool]:
+        include_unreadable: bool = False,
+        resolved_this_run: Optional[set] = None,
+    ) -> Tuple[List[Dict[str, Any]], bool]:
         """
-        Resolves Daily app to-dos (type=2), downloading and transcribing
-        handwritten items whose text only exists as an ink PNG (`url`) while
-        `content` is empty, as well as handwritten remarks (`remarkUrl`).
+        Resolves Daily app to-dos (type=2), reusing cached transcripts for
+        unchanged handwritten items (`url` / `remarkUrl`) so syncs don't
+        re-download or re-transcribe them every time. When `include_unreadable`
+        is True, failed handwritten items or remarks are kept with a clear
+        placeholder instead of dropped.
         """
         had_failure = False
         resolved: List[Dict[str, Any]] = []
+        todo_cache = self.state.setdefault("daily_todos", {})
+        ocr_id = self._ocr_identity()
 
         for idx, t in enumerate(sorted(todos, key=_todo_sort_key), start=1):
             content = (t.get("content") or "").strip()
             img_url = (t.get("url") or "").strip()
-            safe_id = _safe_cache_id(t.get("id"), idx)
+            raw_id = t.get("id")
+            todo_key = str(raw_id) if raw_id not in (None, "") else None
+            safe_id = _safe_cache_id(raw_id, idx)
+            last_mod = t.get("lastModifiedTime") or 0
+            updated_at = str(t.get("updatedAt") or "")
+            url_fp = [img_url, last_mod, updated_at]
+            remark_url = (t.get("remarkUrl") or "").strip()
+            remark_fp = [remark_url, last_mod, updated_at]
+            cached_todo = todo_cache.get(todo_key, {}) if todo_key else {}
+            if not isinstance(cached_todo, dict):
+                cached_todo = {}
+
+            already_resolved = bool(
+                todo_key and resolved_this_run is not None and todo_key in resolved_this_run
+            )
+            effective_force = force and not already_resolved
+            new_cache_entry: Optional[Dict[str, Any]] = None
+            item_failed = False
 
             if not content and img_url:
                 local_cache_img = LOCAL_CACHE_DIR / f"daily_todo_{safe_id}.png"
-                try:
-                    self.client.download_file(img_url, str(local_cache_img))
-                except Exception as e:
-                    print(f"Error downloading Daily app to-do for {date_str}: {e}")
-                    had_failure = True
-                    continue
-
-                if local_cache_img.exists():
-                    try:
-                        raw = self.ocr.transcribe(
-                            str(local_cache_img),
-                            context_prompt=(
-                                f"Single handwritten to-do item from Viwoods Daily app for {date_str}. "
-                                "Return only the plain task text on one line without bullets or checkboxes."
-                            ),
-                            force=force,
-                        )
-                    except OCRError:
-                        had_failure = True
-                        continue
-
-                    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL)
-                    cleaned = " ".join(line.strip() for line in cleaned.splitlines() if line.strip())
-                    content = re.sub(
-                        r"^(?:[-*•]\s*)?(?:\[[ xX]?\]\s*|[☐☑✓✔]\s*)?",
-                        "",
-                        cleaned,
-                    ).strip()
+                if (
+                    not effective_force
+                    and cached_todo.get("url_fp") == url_fp
+                    and cached_todo.get("ocr_id") == ocr_id
+                    and cached_todo.get("content")
+                ):
+                    content = cached_todo["content"]
                 else:
-                    had_failure = True
-                    continue
+                    need_download = (
+                        effective_force
+                        or cached_todo.get("url_fp") != url_fp
+                        or not local_cache_img.exists()
+                    )
+                    dl_ok = True
+                    if need_download:
+                        try:
+                            self.client.download_file(img_url, str(local_cache_img))
+                        except Exception as e:
+                            print(f"Error downloading Daily app to-do for {date_str}: {e}")
+                            dl_ok = False
+
+                    if dl_ok and local_cache_img.exists():
+                        try:
+                            raw = self.ocr.transcribe(
+                                str(local_cache_img),
+                                context_prompt=(
+                                    f"Single handwritten to-do item from Viwoods Daily app for {date_str}. "
+                                    "Return only the plain task text on one line without bullets or checkboxes."
+                                ),
+                                force=effective_force,
+                            )
+                        except OCRError:
+                            item_failed = True
+                        else:
+                            cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL)
+                            cleaned = " ".join(line.strip() for line in cleaned.splitlines() if line.strip())
+                            content = re.sub(
+                                r"^(?:[-*•]\s*)?(?:\[[ xX]?\]\s*|[☐☑✓✔]\s*)?",
+                                "",
+                                cleaned,
+                            ).strip()
+                            if todo_key and content:
+                                new_cache_entry = dict(cached_todo)
+                                new_cache_entry["url_fp"] = url_fp
+                                new_cache_entry["ocr_id"] = ocr_id
+                                new_cache_entry["content"] = content
+                    else:
+                        item_failed = True
+
+                    if item_failed:
+                        had_failure = True
+                        if include_unreadable:
+                            content = UNREADABLE_TODO_TEXT
+                        else:
+                            continue
 
             if not content:
                 continue
 
             remark = (t.get("remark") or "").strip()
-            remark_url = (t.get("remarkUrl") or "").strip()
+            remark_failed = False
             if not remark and remark_url:
                 local_remark_img = LOCAL_CACHE_DIR / f"daily_todo_remark_{safe_id}.png"
-                try:
-                    self.client.download_file(remark_url, str(local_remark_img))
-                except Exception as e:
-                    print(f"Error downloading Daily app to-do remark for {date_str}: {e}")
-                    had_failure = True
+                if (
+                    not effective_force
+                    and cached_todo.get("remark_fp") == remark_fp
+                    and cached_todo.get("ocr_id") == ocr_id
+                    and cached_todo.get("remark")
+                ):
+                    remark = cached_todo["remark"]
                 else:
-                    if local_remark_img.exists():
+                    need_download = (
+                        effective_force
+                        or cached_todo.get("remark_fp") != remark_fp
+                        or not local_remark_img.exists()
+                    )
+                    dl_ok = True
+                    if need_download:
+                        try:
+                            self.client.download_file(remark_url, str(local_remark_img))
+                        except Exception as e:
+                            print(f"Error downloading Daily app to-do remark for {date_str}: {e}")
+                            dl_ok = False
+
+                    if dl_ok and local_remark_img.exists():
                         try:
                             raw_remark = self.ocr.transcribe(
                                 str(local_remark_img),
@@ -1044,16 +1162,51 @@ class SyncEngine:
                                     f"Handwritten note/remark for a to-do item from Viwoods Daily app for {date_str}. "
                                     "Return only the plain note text."
                                 ),
-                                force=force,
+                                force=effective_force,
                             )
-                            remark = re.sub(r"<think>.*?</think>", "", raw_remark or "", flags=re.DOTALL).strip()
                         except OCRError:
-                            had_failure = True
+                            remark_failed = True
+                        else:
+                            remark = re.sub(r"<think>.*?</think>", "", raw_remark or "", flags=re.DOTALL).strip()
+                            if todo_key and remark:
+                                base_entry = new_cache_entry if new_cache_entry is not None else dict(cached_todo)
+                                base_entry["remark_fp"] = remark_fp
+                                base_entry["ocr_id"] = ocr_id
+                                base_entry["remark"] = remark
+                                new_cache_entry = base_entry
                     else:
+                        remark_failed = True
+
+                    if remark_failed:
                         had_failure = True
+                        if include_unreadable:
+                            remark = UNREADABLE_REMARK_TEXT
+
+            if new_cache_entry is not None and todo_key:
+                todo_cache[todo_key] = new_cache_entry
+                self._dirty_todos.add(todo_key)
+            if todo_key and resolved_this_run is not None and not item_failed and not remark_failed:
+                resolved_this_run.add(todo_key)
 
             resolved.append({**t, "content": content, "remark": remark})
 
+        return resolved, had_failure
+
+    def _resolve_daily_todos(
+        self,
+        todos: List[Dict[str, Any]],
+        date_str: str,
+        force: bool = False,
+        resolved_this_run: Optional[set] = None,
+    ) -> Tuple[str, bool]:
+        """Resolves and renders Daily app to-dos (type=2) for one daily note."""
+        resolved, had_failure = self._resolve_daily_todo_items(
+            todos,
+            date_str,
+            force=force,
+            include_unreadable=False,
+            resolved_this_run=resolved_this_run,
+        )
         return self._render_daily_todos(resolved), had_failure
 
     @_one_sync_at_a_time
@@ -1131,6 +1284,7 @@ class SyncEngine:
             by_date.setdefault(date_str, {"notes": [], "todos": []})["todos"].append(it)
 
         create_missing = getattr(self.config, "create_missing_daily_notes", False)
+        resolved_this_run: set = set()
         synced = 0
 
         for date_str, entries in sorted(by_date.items()):
@@ -1173,7 +1327,7 @@ class SyncEngine:
             pages_data = []
             page_failed = False
             todo_block, todo_failed = self._resolve_daily_todos(
-                entries["todos"], date_str, force=force
+                entries["todos"], date_str, force=force, resolved_this_run=resolved_this_run
             )
             if todo_failed:
                 page_failed = True
@@ -1306,6 +1460,19 @@ class SyncEngine:
                 self._save_state()
                 self.removed.append(item_info)
 
+        if getattr(self.config, "daily_todo_list", False):
+            self._update_daily_todo_list(
+                now=now,
+                start=start,
+                start_str=start_str,
+                days_back=days_back,
+                todo_items=todo_items,
+                todos_ok=todos_ok,
+                force=force,
+                dry_run=dry_run,
+                resolved_this_run=resolved_this_run,
+            )
+
         if not self._in_sync_all and progress_cb:
             verb = "would be updated" if dry_run else "updated"
             if dry_run:
@@ -1326,3 +1493,132 @@ class SyncEngine:
             progress_cb(summary, 1.0)
 
         return synced
+
+    def _update_daily_todo_list(
+        self,
+        now: datetime,
+        start: datetime,
+        start_str: str,
+        days_back: int,
+        todo_items: List[Dict[str, Any]],
+        todos_ok: bool,
+        force: bool = False,
+        dry_run: bool = False,
+        resolved_this_run: Optional[set] = None,
+    ) -> None:
+        """
+        Rebuilds <mirror>/To-dos.md from all open, undeleted Daily app to-dos
+        across the regular window plus an older lookback slice (365 days, or
+        earlier if an older open to-do was seen previously). Never overwrites
+        the note when any to-do fetch failed or when the file isn't managed
+        by InkBridge.
+        """
+        if not todos_ok:
+            return
+
+        wide_days = max(DAILY_TODO_LOOKBACK_DAYS, max(0, days_back))
+        wide_start_str = (now - timedelta(days=wide_days)).strftime("%Y-%m-%d")
+        recorded_oldest = _normalize_daily_date(self.state.get("oldest_open_todo_date"))
+        if recorded_oldest and recorded_oldest < wide_start_str:
+            wide_start_str = recorded_oldest
+
+        older_todo_items: List[Dict[str, Any]] = []
+        if wide_start_str < start_str:
+            older_end_str = (start - timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                older_todo_items = self.client.get_daily_list(
+                    wide_start_str, older_end_str, app_type=2
+                )
+            except AuthError:
+                raise
+            except Exception as e:
+                print(f"Error fetching older Daily app to-dos: {e}")
+                self.incomplete.append(f"Daily app to-dos (older lookback fetch failed: {e})")
+                return
+
+        if dry_run:
+            if not self.vault.can_write_daily_todo_list():
+                self.incomplete.append(
+                    "To-dos.md already exists and was not created by InkBridge; leaving it untouched."
+                )
+                return
+            self.planned.append({
+                "uuid": "daily-todo-list",
+                "name": "To-dos.md",
+                "folder": "Daily",
+                "app_type": "daily",
+                "reason": "update" if self.vault.daily_todo_list_path().exists() else "new",
+            })
+            return
+
+        if not self.vault.can_write_daily_todo_list():
+            target = self.vault.daily_todo_list_path()
+            print(
+                f"Warning: {target} already exists and was not created by InkBridge; "
+                "leaving it untouched."
+            )
+            self.incomplete.append(
+                "To-dos.md already exists and was not created by InkBridge; leaving it untouched."
+            )
+            return
+
+        # Combine older lookback + regular window; prefer the recent window on id collision.
+        merged_todos: List[Dict[str, Any]] = []
+        seen_by_id: Dict[str, int] = {}
+        for item in older_todo_items + todo_items:
+            raw_id = item.get("id")
+            if raw_id not in (None, ""):
+                key = str(raw_id)
+                if key in seen_by_id:
+                    merged_todos[seen_by_id[key]] = item
+                    continue
+                seen_by_id[key] = len(merged_todos)
+            merged_todos.append(item)
+
+        open_by_date: Dict[str, List[Dict[str, Any]]] = {}
+        for item in merged_todos:
+            if _is_truthy_flag(item.get("isDelete")) or _is_truthy_flag(item.get("isFinish")):
+                continue
+            date_str = _normalize_daily_date(item.get("date"))
+            if not date_str:
+                continue
+            open_by_date.setdefault(date_str, []).append(item)
+
+        grouped: List[Tuple[str, List[Dict[str, Any]]]] = []
+        unreadable_dates: List[str] = []
+        for date_str in sorted(open_by_date):
+            resolved_items, had_failure = self._resolve_daily_todo_items(
+                open_by_date[date_str],
+                date_str,
+                force=force,
+                include_unreadable=True,
+                resolved_this_run=resolved_this_run,
+            )
+            if had_failure:
+                unreadable_dates.append(date_str)
+            if resolved_items:
+                grouped.append((date_str, resolved_items))
+
+        if unreadable_dates:
+            self.incomplete.append(
+                f"Daily app to-dos: handwritten item(s) could not be read for "
+                f"{', '.join(unreadable_dates)} and will be retried on the next sync."
+            )
+
+        self.vault.write_daily_todo_list(grouped)
+
+        new_oldest = min(open_by_date) if open_by_date else None
+        if self.state.get("oldest_open_todo_date") != new_oldest:
+            self.state["oldest_open_todo_date"] = new_oldest
+            self._oldest_open_todo_dirty = True
+
+        todo_cache = self.state.setdefault("daily_todos", {})
+        for cached_key in list(todo_cache):
+            if cached_key not in seen_by_id:
+                todo_cache.pop(cached_key, None)
+                self._dirty_todos.discard(cached_key)
+                self._removed_todos.add(cached_key)
+
+        self.ocr.flush_cache()
+        if self._dirty_todos or self._removed_todos or self._oldest_open_todo_dirty:
+            self._save_state()

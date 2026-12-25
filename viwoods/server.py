@@ -188,6 +188,7 @@ class ConfigUpdateRequest(BaseModel):
     infer_tasks: Optional[bool] = None
     max_inferred_tasks: Optional[int] = None
     daily_app_days_back: Optional[int] = None
+    daily_todo_list: Optional[bool] = None
     remove_deleted_notebooks: Optional[bool] = None
     max_deletions_per_sync: Optional[int] = None
     notify_url: Optional[str] = None

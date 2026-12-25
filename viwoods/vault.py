@@ -3,12 +3,14 @@ import re
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import CONFIG_PATH, Config
 from .obsidian import DailyNoteSettings, format_moment, read_daily_note_settings, render_template
 
 _MIRROR_ID_RE = re.compile(r"""^resource_id:\s*["']([^"']+)["']""", re.MULTILINE)
+DAILY_TODO_LIST_FILENAME = "To-dos.md"
+_MANAGED_TODO_RE = re.compile(r"""^inkbridge_note:\s*["']?daily-todo-list["']?\s*$""", re.MULTILINE)
 
 # Delimiters for the block Viwoods owns inside a daily note. Everything
 # outside START/END is the user's and is never touched. They are Obsidian's
@@ -857,3 +859,100 @@ class ObsidianVault:
         with open(target_note, "w", encoding="utf-8") as f:
             f.write(template_content)
         return target_note
+
+    # --- Consolidated open to-do list ----------------------------------------
+
+    def daily_todo_list_path(self) -> Path:
+        """Where the consolidated open to-do note lives: <mirror>/To-dos.md."""
+        return self.mirror_dir / DAILY_TODO_LIST_FILENAME
+
+    def is_managed_daily_todo_list(self, path: Optional[Path] = None) -> bool:
+        """True if `path` exists and carries InkBridge's daily-todo-list frontmatter marker."""
+        target = path or self.daily_todo_list_path()
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                head = f.read(2000)
+        except (OSError, UnicodeDecodeError):
+            return False
+        if not head.startswith("---"):
+            return False
+        lines = head.splitlines()
+        end_idx = None
+        for idx, line in enumerate(lines[1:], start=1):
+            if line.strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is None:
+            return False
+        frontmatter = "\n".join(lines[1:end_idx])
+        return bool(_MANAGED_TODO_RE.search(frontmatter))
+
+    def can_write_daily_todo_list(self) -> bool:
+        """True if To-dos.md doesn't exist yet or was created by InkBridge."""
+        target = self.daily_todo_list_path()
+        return not target.exists() or self.is_managed_daily_todo_list(target)
+
+    def write_daily_todo_list(
+        self,
+        open_todos_by_date: List[Tuple[str, List[Dict[str, Any]]]]
+    ) -> Optional[Path]:
+        """
+        Rewrites <mirror>/To-dos.md with open, undeleted Daily app to-dos grouped
+        oldest-first by date. Refuses to overwrite a file InkBridge didn't create.
+        """
+        target = self.daily_todo_list_path()
+        if target.exists() and not self.is_managed_daily_todo_list(target):
+            return None
+
+        updated_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        # Intentionally omits resource_id so notebook mirror indexing/pruning ignores it.
+        lines = [
+            "---",
+            'title: "To-dos"',
+            f'updated: "{updated_str}"',
+            "tags:",
+            "  - viwoods",
+            "  - todos",
+            'inkbridge_note: "daily-todo-list"',
+            "---",
+            "",
+            "# Open To-dos",
+            "",
+            "> [!note] Managed by InkBridge",
+            "> This note is overwritten on each sync. Check off or edit to-dos on your Viwoods tablet — changes made here will be replaced next time InkBridge syncs.",
+            "",
+        ]
+
+        if not open_todos_by_date:
+            lines.append("*No open to-dos.*")
+            lines.append("")
+        else:
+            for date_str, items in open_todos_by_date:
+                lines.append(f"## {date_str}")
+                lines.append("")
+                for item in items:
+                    content = (item.get("content") or "").strip()
+                    if not content:
+                        continue
+                    lines.append(f"- [ ] {content}")
+                    remark = (item.get("remark") or "").strip()
+                    if remark:
+                        for remark_line in remark.splitlines():
+                            cleaned = remark_line.strip()
+                            if cleaned:
+                                lines.append(f"  {cleaned}")
+                lines.append("")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".md.tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            os.replace(tmp_path, target)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return target

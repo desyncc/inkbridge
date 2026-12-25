@@ -75,3 +75,22 @@ def test_preview_rejects_daily_entries_with_clear_400():
 
     assert response.status_code == 400
     assert "daily notes" in response.json()["detail"].lower()
+
+
+def test_config_api_saves_and_returns_daily_todo_list(tmp_path, monkeypatch):
+    from viwoods import config as config_module
+
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.json")
+    client = TestClient(server.app, base_url=ORIGIN)
+
+    initial = client.get("/api/config")
+    assert initial.status_code == 200
+    assert initial.json()["config"]["daily_todo_list"] is False
+
+    updated = client.post("/api/config", json={"daily_todo_list": True})
+    assert updated.status_code == 200
+    assert updated.json()["config"]["daily_todo_list"] is True
+
+    fetched = client.get("/api/config")
+    assert fetched.status_code == 200
+    assert fetched.json()["config"]["daily_todo_list"] is True

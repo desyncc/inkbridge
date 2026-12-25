@@ -6,6 +6,18 @@ All notable changes to InkBridge are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Single open to-dos note (`daily_todo_list`).** Off by default. When turned on (in Settings or
+  `config.json`), each full sync and `daily` sync maintains one `To-dos.md` note at the top of
+  `vault_mirror_folder` (default `99 - Viwoods/To-dos.md`) listing every unfinished, undeleted
+  Viwoods Daily app to-do grouped oldest first by date, with remarks indented underneath. Finished
+  or deleted items drop off on the next sync, unchanged handwritten items aren't re-downloaded or
+  re-transcribed, unreadable handwritten items stay listed as unreadable instead of disappearing,
+  and an older 365-day+ lookback keeps stuck open to-dos from silently aging out after 30 days.
+  Existing daily-note to-dos stay unchanged, failed fetches preserve the old note, `--dry-run`
+  writes nothing, and InkBridge never overwrites a `To-dos.md` it didn't create.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

@@ -97,6 +97,39 @@ Otherwise, from a normal checkout:
 
    First sync transcribes every page once, so if you have a lot of notes go make some food or whatever. After that it only runs on what changed.
 
+## Updating
+
+Your config, Viwoods token, sync state, and OCR cache live outside the repo (in `~/.viwoods/`, or in the `viwoods-data` volume for Docker), so updating won't wipe any of that.
+
+- **pipx:**
+
+  ```bash
+  pipx upgrade inkbridge
+  ```
+
+  If you originally pinned a tag like `@v1.1.0`, `pipx upgrade` stays on that tag. Run this instead to jump to the new release (or leave off `@v1.2.0` to track `main`):
+
+  ```bash
+  pipx install --force git+https://github.com/desyncc/inkbridge.git@v1.2.0
+  ```
+
+- **Git checkout:**
+
+  ```bash
+  git pull
+  source .venv/bin/activate      # Windows: .venv\Scripts\activate
+  pip install -r requirements.txt
+  ```
+
+- **Docker:**
+
+  ```bash
+  git pull
+  docker compose up -d --build
+  ```
+
+After updating, restart `serve` or `daemon` (or run `systemctl --user restart inkbridge` if you use the systemd unit) so the new code actually loads.
+
 ## Daily notes and the Daily app
 
 Daily notes are the part that trips people up the most, so here's what it's actually doing under the hood:
